@@ -154,6 +154,29 @@ Quaternion make_world_up_camera_rotation(const Vector3 & direction) {
 	return Quaternion::normalize(Quaternion::look_rotation(-direction, reference_up));
 }
 
+Quaternion sample_shoemake_quaternion(
+	std::mt19937 & random, std::uniform_real_distribution<float> & uniform) {
+	const float u1 = uniform(random);
+	const float u2 = uniform(random);
+	const float u3 = uniform(random);
+	const float root_one_minus_u1 = sqrtf(1.0f - u1);
+	const float root_u1 = sqrtf(u1);
+	const float angle_2 = TWO_PI * u2;
+	const float angle_3 = TWO_PI * u3;
+	return Quaternion(
+		root_one_minus_u1 * sinf(angle_2),
+		root_one_minus_u1 * cosf(angle_2),
+		root_u1 * sinf(angle_3),
+		root_u1 * cosf(angle_3));
+}
+
+Quaternion canonicalize_quaternion(Quaternion rotation) {
+	if (rotation.w < 0.0f) {
+		rotation = Quaternion(-rotation.x, -rotation.y, -rotation.z, -rotation.w);
+	}
+	return rotation;
+}
+
 } // namespace
 
 Scene::Scene(Allocator * allocator) : allocator(allocator), asset_manager(allocator), camera(Math::deg_to_rad(85.0f)), meshes(allocator), punctual_lights(allocator), directional_lights(allocator), camera_presets(allocator), counter_camera_views(allocator), uniform_counter_quaternions(allocator), uniform_fps_quaternions(allocator), camera_keyframes(allocator) {
@@ -250,23 +273,35 @@ bool Scene::set_counter_camera_sample(uint64_t sample_index, uint64_t sample_cou
 bool Scene::set_uniform_quaternion_counter_sample(
 	uint64_t render_index, uint64_t position_count, uint64_t quaternion_count,
 	CounterQuaternionDistribution distribution, float horizon_power, float horizon_mix,
-	CounterQuaternionRollMode roll_mode) {
+	CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees) {
 	if (position_count == 0 || quaternion_count == 0 || camera_keyframes.size() == 0) return false;
 
 	horizon_power = Math::max(horizon_power, 0.0f);
 	horizon_mix = Math::clamp(horizon_mix, 0.0f, 1.0f);
+	path_yaw_degrees = Math::clamp(path_yaw_degrees, 0.1f, 180.0f);
+	path_pitch_degrees = Math::clamp(path_pitch_degrees, 0.1f, 90.0f);
+	const bool path_window = distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION;
+	const bool world_pitch_window = distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
+	const bool position_window = path_window || world_pitch_window;
+	const uint64_t stored_quaternion_count = quaternion_count * (position_window ? position_count : 1ull);
 	const bool sampling_changed =
 		cached_counter_quaternion_distribution != distribution ||
 		cached_counter_quaternion_horizon_power != horizon_power ||
 		cached_counter_quaternion_horizon_mix != horizon_mix ||
-		cached_counter_quaternion_roll_mode != roll_mode;
-	if (uniform_counter_quaternions.size() != quaternion_count || sampling_changed) {
+		cached_counter_quaternion_roll_mode != roll_mode ||
+		cached_counter_quaternion_position_count != position_count ||
+		cached_counter_quaternion_yaw_degrees != path_yaw_degrees ||
+		cached_counter_quaternion_pitch_degrees != path_pitch_degrees;
+	if (uniform_counter_quaternions.size() != stored_quaternion_count || sampling_changed) {
 		uniform_counter_quaternions.clear();
-		uniform_counter_quaternions.reserve(quaternion_count);
+		uniform_counter_quaternions.reserve(stored_quaternion_count);
 		cached_counter_quaternion_distribution = distribution;
 		cached_counter_quaternion_horizon_power = horizon_power;
 		cached_counter_quaternion_horizon_mix = horizon_mix;
 		cached_counter_quaternion_roll_mode = roll_mode;
+		cached_counter_quaternion_position_count = position_count;
+		cached_counter_quaternion_yaw_degrees = path_yaw_degrees;
+		cached_counter_quaternion_pitch_degrees = path_pitch_degrees;
 		// Keep the historical fixed-seed Shoemake path byte-for-byte equivalent
 		// so existing uniform experiments remain reproducible.
 		std::mt19937 random(0x51A7E123u);
@@ -274,21 +309,64 @@ bool Scene::set_uniform_quaternion_counter_sample(
 		double sum_abs_world_y = 0.0;
 		double sum_squared_world_y = 0.0;
 		double sum_world_up_alignment = 0.0;
-		for (uint64_t i = 0; i < quaternion_count; ++i) {
+		auto append_rotation = [&](Quaternion rotation) {
+			rotation = canonicalize_quaternion(rotation);
+			const Vector3 sampled_direction = Vector3::normalize(
+				rotation * Vector3(0.0f, 0.0f, -1.0f));
+			const Vector3 reference_up = fabsf(sampled_direction.y) < 0.999f
+				? Vector3(0.0f, 1.0f, 0.0f) : Vector3(1.0f, 0.0f, 0.0f);
+			const Vector3 projected_world_up = Vector3::normalize(
+				reference_up - Vector3::dot(reference_up, sampled_direction) * sampled_direction);
+			const Vector3 camera_up = Vector3::normalize(
+				rotation * Vector3(0.0f, 1.0f, 0.0f));
+			sum_abs_world_y += fabs(double(sampled_direction.y));
+			sum_squared_world_y += double(sampled_direction.y) * double(sampled_direction.y);
+			sum_world_up_alignment += double(Vector3::dot(camera_up, projected_world_up));
+			uniform_counter_quaternions.push_back(rotation);
+		};
+
+		uint64_t proposal_count = 0;
+		float maximum_accepted_yaw_degrees = 0.0f;
+		float maximum_accepted_pitch_degrees = 0.0f;
+		if (position_window) {
+			for (uint64_t position_index = 0; position_index < position_count; ++position_index) {
+				if (!set_camera_keyframe_sample(position_index, position_count)) return false;
+				const Vector3 reference_forward = Vector3::normalize(
+					camera.rotation * Vector3(0.0f, 0.0f, -1.0f));
+				const Vector3 reference_right = Vector3::normalize(
+					camera.rotation * Vector3(1.0f, 0.0f, 0.0f));
+				const Vector3 reference_up = Vector3::normalize(
+					camera.rotation * Vector3(0.0f, 1.0f, 0.0f));
+				uint64_t accepted = 0;
+				while (accepted < quaternion_count) {
+					Quaternion rotation = sample_shoemake_quaternion(random, uniform);
+					const Vector3 direction = Vector3::normalize(
+						rotation * Vector3(0.0f, 0.0f, -1.0f));
+					++proposal_count;
+					const float local_x = Vector3::dot(direction, reference_right);
+					const float local_y = Vector3::dot(direction, reference_up);
+					const float local_z = Vector3::dot(direction, reference_forward);
+					const float yaw_degrees = path_window
+						? Math::rad_to_deg(atan2f(local_x, local_z))
+						: Math::rad_to_deg(atan2f(direction.x, -direction.z));
+					const float pitch_degrees = path_window
+						? Math::rad_to_deg(atan2f(local_y, sqrtf(local_x * local_x + local_z * local_z)))
+						: Math::rad_to_deg(atan2f(direction.y, sqrtf(direction.x * direction.x + direction.z * direction.z)));
+					if ((path_window && fabsf(yaw_degrees) > path_yaw_degrees) ||
+						fabsf(pitch_degrees) > path_pitch_degrees) continue;
+					maximum_accepted_yaw_degrees = Math::max(maximum_accepted_yaw_degrees, fabsf(yaw_degrees));
+					maximum_accepted_pitch_degrees = Math::max(maximum_accepted_pitch_degrees, fabsf(pitch_degrees));
+					if (roll_mode == CounterQuaternionRollMode::WORLD_UP) {
+						rotation = make_world_up_camera_rotation(direction);
+					}
+					append_rotation(rotation);
+					++accepted;
+				}
+			}
+		} else for (uint64_t i = 0; i < quaternion_count; ++i) {
 			Quaternion rotation;
 			if (distribution == CounterQuaternionDistribution::UNIFORM) {
-				const float u1 = uniform(random);
-				const float u2 = uniform(random);
-				const float u3 = uniform(random);
-				const float root_one_minus_u1 = sqrtf(1.0f - u1);
-				const float root_u1 = sqrtf(u1);
-				const float angle_2 = TWO_PI * u2;
-				const float angle_3 = TWO_PI * u3;
-				rotation = Quaternion(
-					root_one_minus_u1 * sinf(angle_2),
-					root_one_minus_u1 * cosf(angle_2),
-					root_u1 * sinf(angle_3),
-					root_u1 * cosf(angle_3));
+				rotation = sample_shoemake_quaternion(random, uniform);
 				if (roll_mode == CounterQuaternionRollMode::WORLD_UP) {
 					// Preserve the exact historical Shoemake forward-direction sequence;
 					// only reconstruct its orientation with world-up zero roll.
@@ -327,94 +405,140 @@ bool Scene::set_uniform_quaternion_counter_sample(
 					rotation = look_rotation;
 				}
 			}
-			// q and -q encode the same rotation. Keep one S^3 representative.
-			if (rotation.w < 0.0f) {
-				rotation = Quaternion(-rotation.x, -rotation.y, -rotation.z, -rotation.w);
-			}
-			const Vector3 sampled_direction = Vector3::normalize(
-				rotation * Vector3(0.0f, 0.0f, -1.0f));
-			const Vector3 reference_up = fabsf(sampled_direction.y) < 0.999f
-				? Vector3(0.0f, 1.0f, 0.0f) : Vector3(1.0f, 0.0f, 0.0f);
-			const Vector3 projected_world_up = Vector3::normalize(
-				reference_up - Vector3::dot(reference_up, sampled_direction) * sampled_direction);
-			const Vector3 camera_up = Vector3::normalize(
-				rotation * Vector3(0.0f, 1.0f, 0.0f));
-			sum_abs_world_y += fabs(double(sampled_direction.y));
-			sum_squared_world_y += double(sampled_direction.y) * double(sampled_direction.y);
-			sum_world_up_alignment += double(Vector3::dot(camera_up, projected_world_up));
-			uniform_counter_quaternions.push_back(rotation);
+			append_rotation(rotation);
 		}
 		const char * roll_label = roll_mode == CounterQuaternionRollMode::UNIFORM
 			? "uniform roll" : "world-up zero roll";
 		if (distribution == CounterQuaternionDistribution::UNIFORM) {
 			IO::print("Prepared {} global uniform-direction camera quaternions (Shoemake forward directions, fixed seed, {}, w >= 0).\n"_sv,
 				quaternion_count, roll_label);
-		} else {
+		} else if (distribution == CounterQuaternionDistribution::WORLD_HORIZON_SINE) {
 			IO::print("Prepared {} global world-horizon-sine camera quaternions (world +Y pole, sin(theta)^{}, horizon mix {}, fixed seed, {}).\n"_sv,
 				quaternion_count, horizon_power, horizon_mix, roll_label);
+		} else if (distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION) {
+			IO::print("Prepared {} world-pitch camera quaternions ({} positions x {} accepted, unrestricted yaw, world pitch +/-{} degrees, maximum accepted pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
+				stored_quaternion_count, position_count, quaternion_count,
+				path_pitch_degrees, maximum_accepted_pitch_degrees,
+				proposal_count,
+				proposal_count > 0 ? float(stored_quaternion_count) / float(proposal_count) : 0.0f,
+				roll_label);
+		} else {
+			IO::print("Prepared {} path-conditioned quaternion samples ({} positions x {} accepted, yaw +/-{} degrees, pitch +/-{} degrees, maximum accepted yaw {}, pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
+				stored_quaternion_count, position_count, quaternion_count,
+				path_yaw_degrees, path_pitch_degrees,
+				maximum_accepted_yaw_degrees, maximum_accepted_pitch_degrees,
+				proposal_count,
+				proposal_count > 0 ? float(stored_quaternion_count) / float(proposal_count) : 0.0f,
+				roll_label);
 		}
 		IO::print("Counter quaternion direction check: mean |world Y| {}, RMS world Y {} (smaller means stronger XZ-equator concentration).\n"_sv,
-			float(sum_abs_world_y / double(quaternion_count)),
-			float(sqrt(sum_squared_world_y / double(quaternion_count))));
+			float(sum_abs_world_y / double(stored_quaternion_count)),
+			float(sqrt(sum_squared_world_y / double(stored_quaternion_count))));
 		std::printf("Counter quaternion roll check: mean camera-up alignment with projected world-up %.9f (world-up mode should be 1).\n",
-			double(sum_world_up_alignment / double(quaternion_count)));
+			double(sum_world_up_alignment / double(stored_quaternion_count)));
 	}
 
 	const uint64_t position_index = render_index / quaternion_count;
 	const uint64_t quaternion_index = render_index % quaternion_count;
 	if (position_index >= position_count) return false;
 	if (!set_camera_keyframe_sample(position_index, position_count)) return false;
-	camera.rotation = uniform_counter_quaternions[quaternion_index];
+	const uint64_t stored_index = (position_window ? position_index * quaternion_count : 0ull) + quaternion_index;
+	camera.rotation = uniform_counter_quaternions[stored_index];
 	return true;
 }
 
 bool Scene::set_uniform_quaternion_fps_sample(
 	uint64_t quaternion_index, uint64_t position_index, uint64_t position_count,
-	uint64_t quaternion_count, CounterQuaternionRollMode roll_mode) {
+	uint64_t quaternion_count, CounterQuaternionDistribution distribution,
+	CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees) {
 	if (position_count == 0 || quaternion_count == 0 || quaternion_index >= quaternion_count || camera_keyframes.size() == 0) return false;
 
-	if (uniform_fps_quaternions.size() != quaternion_count || cached_fps_quaternion_roll_mode != roll_mode) {
+	path_yaw_degrees = Math::clamp(path_yaw_degrees, 0.1f, 180.0f);
+	path_pitch_degrees = Math::clamp(path_pitch_degrees, 0.1f, 90.0f);
+	const bool path_window = distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION;
+	const bool world_pitch_window = distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
+	const bool position_window = path_window || world_pitch_window;
+	const uint64_t stored_quaternion_count = quaternion_count * (position_window ? position_count : 1ull);
+	const bool sampling_changed =
+		cached_fps_quaternion_distribution != distribution ||
+		cached_fps_quaternion_roll_mode != roll_mode ||
+		cached_fps_quaternion_position_count != position_count ||
+		cached_fps_quaternion_yaw_degrees != path_yaw_degrees ||
+		cached_fps_quaternion_pitch_degrees != path_pitch_degrees;
+	if (uniform_fps_quaternions.size() != stored_quaternion_count || sampling_changed) {
 		uniform_fps_quaternions.clear();
-		uniform_fps_quaternions.reserve(quaternion_count);
+		uniform_fps_quaternions.reserve(stored_quaternion_count);
+		cached_fps_quaternion_distribution = distribution;
 		cached_fps_quaternion_roll_mode = roll_mode;
+		cached_fps_quaternion_position_count = position_count;
+		cached_fps_quaternion_yaw_degrees = path_yaw_degrees;
+		cached_fps_quaternion_pitch_degrees = path_pitch_degrees;
 		// Deliberately independent from the counter-training quaternion seed.
 		std::mt19937 random(0xB17E5EEDu);
 		std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
-		// The fourth raw sample clustered with the second and third samples on
-		// the world -X side. Use raw sample 7 as B3, then retain every displaced
-		// sample in deterministic order if a run requests more than four.
-		static constexpr uint64_t first_sample_order[8] = { 0, 1, 2, 7, 3, 4, 5, 6 };
-		const uint64_t candidate_count = Math::max(quaternion_count, uint64_t(8));
-		std::vector<Quaternion> candidates;
-		candidates.reserve(candidate_count);
-		for (uint64_t i = 0; i < candidate_count; ++i) {
-			const float u1 = uniform(random);
-			const float u2 = uniform(random);
-			const float u3 = uniform(random);
-			const float root_one_minus_u1 = sqrtf(1.0f - u1);
-			const float root_u1 = sqrtf(u1);
-			const float angle_2 = TWO_PI * u2;
-			const float angle_3 = TWO_PI * u3;
-			Quaternion rotation(
-				root_one_minus_u1 * sinf(angle_2),
-				root_one_minus_u1 * cosf(angle_2),
-				root_u1 * sinf(angle_3),
-				root_u1 * cosf(angle_3));
-			if (roll_mode == CounterQuaternionRollMode::WORLD_UP) {
-				const Vector3 direction = Vector3::normalize(
-					rotation * Vector3(0.0f, 0.0f, -1.0f));
-				rotation = make_world_up_camera_rotation(direction);
+		uint64_t proposal_count = 0;
+		float maximum_accepted_yaw_degrees = 0.0f;
+		float maximum_accepted_pitch_degrees = 0.0f;
+		if (position_window) {
+			for (uint64_t sample_position = 0; sample_position < position_count; ++sample_position) {
+				if (!set_camera_keyframe_sample(sample_position, position_count)) return false;
+				const Vector3 reference_forward = Vector3::normalize(
+					camera.rotation * Vector3(0.0f, 0.0f, -1.0f));
+				const Vector3 reference_right = Vector3::normalize(
+					camera.rotation * Vector3(1.0f, 0.0f, 0.0f));
+				const Vector3 reference_up = Vector3::normalize(
+					camera.rotation * Vector3(0.0f, 1.0f, 0.0f));
+				uint64_t accepted = 0;
+				while (accepted < quaternion_count) {
+					Quaternion rotation = sample_shoemake_quaternion(random, uniform);
+					const Vector3 direction = Vector3::normalize(
+						rotation * Vector3(0.0f, 0.0f, -1.0f));
+					++proposal_count;
+					const float local_x = Vector3::dot(direction, reference_right);
+					const float local_y = Vector3::dot(direction, reference_up);
+					const float local_z = Vector3::dot(direction, reference_forward);
+					const float yaw_degrees = path_window
+						? Math::rad_to_deg(atan2f(local_x, local_z))
+						: Math::rad_to_deg(atan2f(direction.x, -direction.z));
+					const float pitch_degrees = path_window
+						? Math::rad_to_deg(atan2f(local_y, sqrtf(local_x * local_x + local_z * local_z)))
+						: Math::rad_to_deg(atan2f(direction.y, sqrtf(direction.x * direction.x + direction.z * direction.z)));
+					if ((path_window && fabsf(yaw_degrees) > path_yaw_degrees) ||
+						fabsf(pitch_degrees) > path_pitch_degrees) continue;
+					maximum_accepted_yaw_degrees = Math::max(maximum_accepted_yaw_degrees, fabsf(yaw_degrees));
+					maximum_accepted_pitch_degrees = Math::max(maximum_accepted_pitch_degrees, fabsf(pitch_degrees));
+					if (roll_mode == CounterQuaternionRollMode::WORLD_UP) {
+						rotation = make_world_up_camera_rotation(direction);
+					}
+					uniform_fps_quaternions.push_back(canonicalize_quaternion(rotation));
+					++accepted;
+				}
 			}
-			if (rotation.w < 0.0f) {
-				rotation = Quaternion(-rotation.x, -rotation.y, -rotation.z, -rotation.w);
+		} else {
+			// The fourth raw sample clustered with the second and third samples on
+			// the world -X side. Use raw sample 7 as B3, then retain every displaced
+			// sample in deterministic order if a run requests more than four.
+			static constexpr uint64_t first_sample_order[8] = { 0, 1, 2, 7, 3, 4, 5, 6 };
+			const uint64_t candidate_count = Math::max(quaternion_count, uint64_t(8));
+			std::vector<Quaternion> candidates;
+			candidates.reserve(candidate_count);
+			for (uint64_t i = 0; i < candidate_count; ++i) {
+				Quaternion rotation = sample_shoemake_quaternion(random, uniform);
+				if (roll_mode == CounterQuaternionRollMode::WORLD_UP) {
+					const Vector3 direction = Vector3::normalize(
+						rotation * Vector3(0.0f, 0.0f, -1.0f));
+					rotation = make_world_up_camera_rotation(direction);
+				}
+				candidates.push_back(canonicalize_quaternion(rotation));
 			}
-			candidates.push_back(rotation);
+			for (uint64_t i = 0; i < quaternion_count; ++i) {
+				const uint64_t candidate_index = i < 8 ? first_sample_order[i] : i;
+				uniform_fps_quaternions.push_back(candidates[candidate_index]);
+			}
 		}
 		double sum_fps_world_up_alignment = 0.0;
-		for (uint64_t i = 0; i < quaternion_count; ++i) {
-			const uint64_t candidate_index = i < 8 ? first_sample_order[i] : i;
-			const Quaternion rotation = candidates[candidate_index];
-			uniform_fps_quaternions.push_back(rotation);
+		for (uint64_t i = 0; i < stored_quaternion_count; ++i) {
+			const Quaternion rotation = uniform_fps_quaternions[i];
 			const Vector3 direction = Vector3::normalize(
 				rotation * Vector3(0.0f, 0.0f, -1.0f));
 			const Vector3 reference_up = fabsf(direction.y) < 0.999f
@@ -424,19 +548,39 @@ bool Scene::set_uniform_quaternion_fps_sample(
 			const Vector3 camera_up = Vector3::normalize(
 				rotation * Vector3(0.0f, 1.0f, 0.0f));
 			sum_fps_world_up_alignment += double(Vector3::dot(camera_up, projected_world_up));
-			std::printf("FPS test rotation B%llu = Quaternion(%.9g, %.9g, %.9g, %.9g)\n",
-				static_cast<unsigned long long>(i),
-				double(rotation.x), double(rotation.y), double(rotation.z), double(rotation.w));
+			if (!position_window && i < quaternion_count) {
+				std::printf("FPS test rotation B%llu = Quaternion(%.9g, %.9g, %.9g, %.9g)\n",
+					static_cast<unsigned long long>(i),
+					double(rotation.x), double(rotation.y), double(rotation.z), double(rotation.w));
+			}
 		}
-		IO::print("Prepared {} independent global FPS rotations (Shoemake forward directions, fixed seed, {}, w >= 0).\n"_sv,
-			quaternion_count,
-			roll_mode == CounterQuaternionRollMode::UNIFORM ? "uniform roll" : "world-up zero roll");
+		if (path_window) {
+			IO::print("Prepared {} independent path-conditioned FPS rotations ({} positions x {} accepted, yaw +/-{} degrees, pitch +/-{} degrees, maximum accepted yaw {}, pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
+				stored_quaternion_count, position_count, quaternion_count,
+				path_yaw_degrees, path_pitch_degrees,
+				maximum_accepted_yaw_degrees, maximum_accepted_pitch_degrees,
+				proposal_count,
+				proposal_count > 0 ? float(stored_quaternion_count) / float(proposal_count) : 0.0f,
+				roll_mode == CounterQuaternionRollMode::UNIFORM ? "uniform roll" : "world-up zero roll");
+		} else if (world_pitch_window) {
+			IO::print("Prepared {} independent world-pitch FPS rotations ({} positions x {} accepted, unrestricted yaw, world pitch +/-{} degrees, maximum accepted pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
+				stored_quaternion_count, position_count, quaternion_count,
+				path_pitch_degrees, maximum_accepted_pitch_degrees,
+				proposal_count,
+				proposal_count > 0 ? float(stored_quaternion_count) / float(proposal_count) : 0.0f,
+				roll_mode == CounterQuaternionRollMode::UNIFORM ? "uniform roll" : "world-up zero roll");
+		} else {
+			IO::print("Prepared {} independent global FPS rotations (Shoemake forward directions, fixed seed, {}, w >= 0).\n"_sv,
+				quaternion_count,
+				roll_mode == CounterQuaternionRollMode::UNIFORM ? "uniform roll" : "world-up zero roll");
+		}
 		std::printf("FPS quaternion roll check: mean camera-up alignment with projected world-up %.9f (world-up mode should be 1).\n",
-			sum_fps_world_up_alignment / double(quaternion_count));
+			sum_fps_world_up_alignment / double(stored_quaternion_count));
 	}
 
 	if (!set_camera_keyframe_sample(position_index, position_count)) return false;
-	camera.rotation = uniform_fps_quaternions[quaternion_index];
+	const uint64_t stored_index = (position_window ? position_index * quaternion_count : 0ull) + quaternion_index;
+	camera.rotation = uniform_fps_quaternions[stored_index];
 	return true;
 }
 

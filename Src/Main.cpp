@@ -77,7 +77,7 @@ int main(int num_args, char ** args) {
 	Args::parse(num_args, args);
 	if (cpu_config.scene_filenames.size() == 0) {
 		//cpu_config.scene_filenames.push_back("Data/sponza/scene.xml"_sv);
-		cpu_config.scene_filenames.push_back("Data/models_0930/bistroexterior_mod_etc1s/bistroexterior_mod.json"_sv);
+		//cpu_config.scene_filenames.push_back("Data/models_0930/bistroexterior_mod_etc1s/bistroexterior_mod.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/bistrointerior_etc1s/Bistrointerior.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/intelSponza_mod_etc1s/intelSponza_mod.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/sanMiguel_etc1s/sanMiguel.json"_sv);
@@ -203,7 +203,7 @@ int main(int num_args, char ** args) {
 
 			timing.time_of_last_screenshot = timing.now;
 		}
-		if (!cpu_config.enable_bvh2_to_bvh8_experiment && Input::is_key_pressed(SDL_SCANCODE_V) &&
+		if (!cpu_config.enable_bvh2_to_bvh8_experiment && !cpu_config.enable_bvh2_to_bvh4_experiment && Input::is_key_pressed(SDL_SCANCODE_V) &&
 			scene.counter_camera_views.size() > 0) {
 			scene.set_counter_camera_sample(counter_camera_preview_index, scene.counter_camera_views.size());
 			integrator->invalidated_camera = true;

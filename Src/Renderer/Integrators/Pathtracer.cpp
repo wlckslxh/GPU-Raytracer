@@ -68,7 +68,8 @@ void Pathtracer::write_experiment_fps_csv() const {
 		// Untagged legacy runs still use a condition-specific filename. Tagged
 		// experiment files keep those values only in their CSV rows and use the
 		// tag solely for information that is not represented by the schema.
-		filename_stem += "_bvh2_to_bvh8_";
+		filename_stem += target_wide_bvh_type == BVHType::BVH4
+			? "_bvh2_to_bvh4_" : "_bvh2_to_bvh8_";
 		if (guRDTC) {
 			filename_stem += "gu_rdtc_t" + std::to_string(guRDTCThreshold) + "_";
 		} else {
@@ -446,24 +447,31 @@ void Pathtracer::init_quaternion_counter_directions() {
 		cpu_config.counter_quaternion_distribution,
 		cpu_config.counter_quaternion_horizon_power,
 		cpu_config.counter_quaternion_horizon_mix,
-		cpu_config.counter_quaternion_roll_mode)) {
+		cpu_config.counter_quaternion_roll_mode,
+		cpu_config.counter_single_ray_valid_yaw_degrees,
+		cpu_config.counter_single_ray_valid_pitch_degrees)) {
 		IO::print("WARNING: Could not prepare quaternion counter directions.\n"_sv);
 		return;
 	}
 
+	const bool position_window =
+		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION ||
+		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
+	const uint64_t stored_direction_count = quaternion_count *
+		(position_window ? cpu_config.counter_collection_frames : 1ull);
 	std::vector<QuaternionCounterDirection> directions;
-	directions.reserve(size_t(quaternion_count));
-	for (uint64_t i = 0; i < quaternion_count; ++i) {
+	directions.reserve(size_t(stored_direction_count));
+	for (uint64_t i = 0; i < stored_direction_count; ++i) {
 		const Vector3 direction = Vector3::normalize(
 			scene.uniform_counter_quaternions[i] * Vector3(0.0f, 0.0f, -1.0f));
 		directions.push_back({ float3 { direction.x, direction.y, direction.z } });
 	}
 
 	ptr_quaternion_counter_directions = CUDAMemory::malloc(directions.data(), directions.size());
-	quaternion_counter_direction_count = directions.size();
+	quaternion_counter_direction_count = size_t(quaternion_count);
 	global_quaternion_counter_directions.set_value(ptr_quaternion_counter_directions);
-	IO::print("Quaternion single-ray counter directions: {} fixed directions, batched per path position.\n"_sv,
-		quaternion_counter_direction_count);
+	IO::print("Quaternion single-ray counter directions: {} directions per position, {} stored entries, batched per path position.\n"_sv,
+		quaternion_counter_direction_count, directions.size());
 }
 
 void Pathtracer::cuda_init(unsigned frame_buffer_handle, int screen_width, int screen_height) {
@@ -1301,7 +1309,7 @@ static const char* get_node_type(
 	return "RESERVED";
 }
 
-void Pathtracer::begin_bvh8_measurement() {
+void Pathtracer::begin_wide_bvh_measurement() {
 	counter_mode = false;
 	// The counter pass may intentionally use a shorter path than the timed
 	// render. update() uploads this modified GPU configuration before the next
@@ -1314,8 +1322,13 @@ void Pathtracer::begin_bvh8_measurement() {
 	invalidated_gpu_config = true;
 
 	collapseBVH();
-	kernel_trace = &kernel_trace_bvh8;
-	kernel_trace_shadow = &kernel_trace_shadow_bvh8;
+	if (target_wide_bvh_type == BVHType::BVH4) {
+		kernel_trace = &kernel_trace_bvh4;
+		kernel_trace_shadow = &kernel_trace_shadow_bvh4;
+	} else {
+		kernel_trace = &kernel_trace_bvh8;
+		kernel_trace_shadow = &kernel_trace_shadow_bvh8;
+	}
 	invalidated_light_sampling = true;
 
 	CUDAMemory::memset_async(ptr_counter_mode, counter_mode, 1, memory_stream);
@@ -1370,6 +1383,10 @@ void Pathtracer::render_vertex_counter_paths(int path_sample_index, int batch_si
 void Pathtracer::render_quaternion_counter_paths(int position_index, int batch_size) {
 	const int total_rays = int(quaternion_counter_direction_count);
 	const int path_index_base = position_index * total_rays;
+	const bool position_window =
+		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION ||
+		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
+	const int direction_base = position_window ? path_index_base : 0;
 	global_counter_only_mode.set_value(true);
 	global_quaternion_counter_batched_mode.set_value(true);
 
@@ -1389,7 +1406,7 @@ void Pathtracer::render_quaternion_counter_paths(int position_index, int batch_s
 		kernel_material_dielectric.set_grid_dim(Math::divide_round_up(ray_count, kernel_material_dielectric.block_dim_x), 1, 1);
 		kernel_material_conductor.set_grid_dim(Math::divide_round_up(ray_count, kernel_material_conductor.block_dim_x), 1, 1);
 
-		kernel_generate_quaternion_counter.execute(path_index_base, direction_offset, ray_count);
+		kernel_generate_quaternion_counter.execute(path_index_base, direction_base, direction_offset, ray_count);
 		for (int bounce = 0; bounce < gpu_config.num_bounces; ++bounce) {
 			kernel_trace->execute(bounce);
 			kernel_sort.execute(bounce, path_sample_index);
@@ -1415,9 +1432,9 @@ void Pathtracer::render() {
 	event_pool.reset();
 
 	CUDACALL(cuStreamSynchronize(memory_stream));
-	if (experiment_state == ExperimentState::PREPARING_BVH8) {
-		begin_bvh8_measurement();
-		return; // The asynchronous BVH8 upload becomes visible next frame.
+	if (experiment_state == ExperimentState::PREPARING_WIDE_BVH) {
+		begin_wide_bvh_measurement();
+		return; // The asynchronous wide-BVH upload becomes visible next frame.
 	}
 	// Start on entry to the first measured frame, rather than at the end of the
 	// final warmup frame. This keeps the warmup frame's trailing CUDA work out
@@ -1481,7 +1498,7 @@ void Pathtracer::render() {
 				}
 				CUDAMemory::memcpy<uint64_t>(triangle_counter_results.data(), ptr_triangle_counter, triangle_counter_count);
 				CUDAMemory::memcpy<uint64_t>(mesh_counter_results.data(), ptr_mesh_counter, mesh_counter_count);
-				begin_bvh8_measurement();
+				begin_wide_bvh_measurement();
 			}
 		} else {
 			++bvh_counter_dumped;
@@ -1606,7 +1623,7 @@ void Pathtracer::render() {
 			CUDAMemory::memcpy<uint64_t>(triangle_counter_results.data(), ptr_triangle_counter, triangle_counter_count);
 			CUDAMemory::memcpy<uint64_t>(mesh_counter_results.data(), ptr_mesh_counter, mesh_counter_count);
 
-			begin_bvh8_measurement();
+			begin_wide_bvh_measurement();
 			// Do not count the final BVH2 counter frame as a BVH8 warm-up frame.
 			pinned_buffer_sizes->reset(batch_size);
 			global_buffer_sizes.set_value(*pinned_buffer_sizes);

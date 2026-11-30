@@ -24,7 +24,9 @@ enum struct CounterCostMode {
 
 enum struct CounterQuaternionDistribution {
 	UNIFORM,
-	WORLD_HORIZON_SINE
+	WORLD_HORIZON_SINE,
+	PATH_CONE_REJECTION,
+	WORLD_PITCH_REJECTION
 };
 
 enum struct CounterQuaternionRollMode {
@@ -82,6 +84,7 @@ struct CPUConfig {
 	// Master switch for the BVH2 -> BVH8 conversion/measurement experiment.
 	// When false, the renderer keeps and traces the BVH selected by bvh_type.
 	bool     enable_bvh2_to_bvh8_experiment = false;
+	bool     enable_bvh2_to_bvh4_experiment = false;
 	bool     enable_bvh_counter_collection = true;
 	// Prefer counter_camera_views during pixel-counter collection when the
 	// manifest provides them. Disable this to collect and measure FPS on the
@@ -175,6 +178,16 @@ struct CPUConfig {
 	// UNIFORM preserves the previous SO(3)/random-roll experiments. WORLD_UP
 	// keeps the sampled forward direction but removes camera roll.
 	CounterQuaternionRollMode counter_quaternion_roll_mode = CounterQuaternionRollMode::UNIFORM;
+	// PATH_CONE_REJECTION keeps only Shoemake-uniform quaternion candidates
+	// whose forward axis lies inside this local yaw/pitch window around the
+	// interpolated camera-keyframe forward axis. WORLD_PITCH_REJECTION instead
+	// treats pitch as absolute elevation from the world XZ plane and leaves yaw
+	// unrestricted. Camera and synthetic single-ray collection use separate
+	// ranges because a full camera frame covers its FOV.
+	float    counter_camera_valid_yaw_degrees = 180.0f;
+	float    counter_camera_valid_pitch_degrees = 90.0f;
+	float    counter_single_ray_valid_yaw_degrees = 180.0f;
+	float    counter_single_ray_valid_pitch_degrees = 90.0f;
 	// False renders one complete pixel frame for every position/quaternion pair.
 	// True emits exactly one counter-only path along the rotated camera forward
 	// direction for every pair, independently of resolution and SPP.
@@ -183,7 +196,10 @@ struct CPUConfig {
 	// measures the same camera-keyframe positions once for each independently
 	// generated, globally fixed uniform rotation after a single BVH collapse.
 	int      fps_uniform_quaternion_count = 0;
+	CounterQuaternionDistribution fps_quaternion_distribution = CounterQuaternionDistribution::UNIFORM;
 	CounterQuaternionRollMode fps_quaternion_roll_mode = CounterQuaternionRollMode::UNIFORM;
+	float    fps_camera_valid_yaw_degrees = 180.0f;
+	float    fps_camera_valid_pitch_degrees = 90.0f;
 	uint64_t counter_collection_frames = 200ull;
 	uint64_t fps_warmup_frames = 10ull;
 	uint64_t fps_measurement_frames = 200ull;

@@ -102,6 +102,7 @@ static void parse_args(const Array<StringView> & args, Allocator * allocator) {
 	options.emplace_back(StringView { }, "nee"_sv, "Enables or disables Next Event Estimation"_sv,        1, [](const Array<StringView> & args, size_t i) { gpu_config.enable_next_event_estimation        = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "mis"_sv, "Enables or disables Multiple Importance Sampling"_sv, 1, [](const Array<StringView> & args, size_t i) { gpu_config.enable_multiple_importance_sampling = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "bvh2-to-bvh8-experiment"_sv, "Enables or disables the BVH2 to BVH8 conversion experiment"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_bvh2_to_bvh8_experiment = parse_arg_bool(args[i + 1]); });
+	options.emplace_back(StringView { }, "bvh2-to-bvh4-experiment"_sv, "Enables or disables the BVH2 to BVH4 conversion experiment"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_bvh2_to_bvh4_experiment = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "counter-collection"_sv, "Enables or disables BVH2 traversal-counter collection"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_bvh_counter_collection = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "counter-use-dedicated-views"_sv, "Uses counter_camera_views instead of camera_keyframes while collecting pixel counters"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.use_dedicated_counter_camera_views = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "fps-use-dedicated-views"_sv, "Uses counter_camera_views instead of camera_keyframes for experiment FPS timing"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.use_dedicated_fps_camera_views = parse_arg_bool(args[i + 1]); });
@@ -147,8 +148,12 @@ static void parse_args(const Array<StringView> & args, Allocator * allocator) {
 			cpu_config.counter_quaternion_distribution = CounterQuaternionDistribution::UNIFORM;
 		} else if (args[i + 1] == "world-horizon-sine") {
 			cpu_config.counter_quaternion_distribution = CounterQuaternionDistribution::WORLD_HORIZON_SINE;
+		} else if (args[i + 1] == "path-cone" || args[i + 1] == "path-window") {
+			cpu_config.counter_quaternion_distribution = CounterQuaternionDistribution::PATH_CONE_REJECTION;
+		} else if (args[i + 1] == "world-pitch-window") {
+			cpu_config.counter_quaternion_distribution = CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
 		} else {
-			IO::print("'{}' is not a recognized counter quaternion distribution! Supported options: uniform, world-horizon-sine\n"_sv, args[i + 1]);
+			IO::print("'{}' is not a recognized counter quaternion distribution! Supported options: uniform, world-horizon-sine, path-window, world-pitch-window\n"_sv, args[i + 1]);
 			IO::exit(1);
 		}
 	});
@@ -164,8 +169,35 @@ static void parse_args(const Array<StringView> & args, Allocator * allocator) {
 			IO::exit(1);
 		}
 	});
+	// Legacy circular-window flags remain accepted by setting equal yaw/pitch limits.
+	options.emplace_back(StringView { }, "counter-camera-valid-half-angle"_sv, "Sets equal path-window camera yaw/pitch rejection limits in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) {
+		const float angle = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 90.0f);
+		cpu_config.counter_camera_valid_yaw_degrees = angle;
+		cpu_config.counter_camera_valid_pitch_degrees = angle;
+	});
+	options.emplace_back(StringView { }, "counter-single-ray-valid-half-angle"_sv, "Sets equal path-window single-ray yaw/pitch rejection limits in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) {
+		const float angle = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 90.0f);
+		cpu_config.counter_single_ray_valid_yaw_degrees = angle;
+		cpu_config.counter_single_ray_valid_pitch_degrees = angle;
+	});
+	options.emplace_back(StringView { }, "counter-camera-valid-yaw"_sv, "Sets the path-window camera yaw rejection limit in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_camera_valid_yaw_degrees = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 180.0f); });
+	options.emplace_back(StringView { }, "counter-camera-valid-pitch"_sv, "Sets the path-window camera pitch rejection limit in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_camera_valid_pitch_degrees = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 90.0f); });
+	options.emplace_back(StringView { }, "counter-single-ray-valid-yaw"_sv, "Sets the path-window single-ray yaw rejection limit in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_single_ray_valid_yaw_degrees = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 180.0f); });
+	options.emplace_back(StringView { }, "counter-single-ray-valid-pitch"_sv, "Sets the path-window single-ray pitch rejection limit in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_single_ray_valid_pitch_degrees = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 90.0f); });
 	options.emplace_back(StringView { }, "counter-quaternion-single-ray"_sv, "Emits one counter-only forward path per position/quaternion instead of rendering a complete pixel frame"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_quaternion_single_ray = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "fps-uniform-quaternions"_sv, "Measures every FPS camera-keyframe position at this many globally fixed uniform rotations after one counter/collapse pass; zero preserves original camera rotations"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.fps_uniform_quaternion_count = Math::max(parse_arg_int(args[i + 1]), 0); });
+	options.emplace_back(StringView { }, "fps-quaternion-distribution"_sv, "Selects uniform or path-cone FPS quaternion sampling"_sv, 1, [](const Array<StringView> & args, size_t i) {
+		if (args[i + 1] == "uniform") {
+			cpu_config.fps_quaternion_distribution = CounterQuaternionDistribution::UNIFORM;
+		} else if (args[i + 1] == "path-cone" || args[i + 1] == "path-window") {
+			cpu_config.fps_quaternion_distribution = CounterQuaternionDistribution::PATH_CONE_REJECTION;
+		} else if (args[i + 1] == "world-pitch-window") {
+			cpu_config.fps_quaternion_distribution = CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
+		} else {
+			IO::print("'{}' is not a recognized FPS quaternion distribution! Supported options: uniform, path-window, world-pitch-window\n"_sv, args[i + 1]);
+			IO::exit(1);
+		}
+	});
 	options.emplace_back(StringView { }, "fps-quaternion-roll-mode"_sv, "Selects uniform camera roll or world-up zero roll for FPS quaternion validation"_sv, 1, [](const Array<StringView> & args, size_t i) {
 		if (args[i + 1] == "uniform") {
 			cpu_config.fps_quaternion_roll_mode = CounterQuaternionRollMode::UNIFORM;
@@ -176,6 +208,13 @@ static void parse_args(const Array<StringView> & args, Allocator * allocator) {
 			IO::exit(1);
 		}
 	});
+	options.emplace_back(StringView { }, "fps-camera-valid-half-angle"_sv, "Sets equal path-window FPS yaw/pitch rejection limits in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) {
+		const float angle = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 90.0f);
+		cpu_config.fps_camera_valid_yaw_degrees = angle;
+		cpu_config.fps_camera_valid_pitch_degrees = angle;
+	});
+	options.emplace_back(StringView { }, "fps-camera-valid-yaw"_sv, "Sets the path-window FPS yaw rejection limit in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.fps_camera_valid_yaw_degrees = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 180.0f); });
+	options.emplace_back(StringView { }, "fps-camera-valid-pitch"_sv, "Sets the path-window FPS pitch rejection limit in degrees"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.fps_camera_valid_pitch_degrees = Math::clamp(parse_arg_float(args[i + 1]), 0.1f, 90.0f); });
 	options.emplace_back(StringView { }, "counter-frames"_sv, "Sets the number of camera-path positions used to collect BVH2 counters"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_collection_frames = parse_arg_nonnegative_u64(args[i + 1]); });
 	options.emplace_back(StringView { }, "fps-warmup-frames"_sv, "Sets the number of rebuilt-BVH warmup frames"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.fps_warmup_frames = parse_arg_nonnegative_u64(args[i + 1]); });
 	options.emplace_back(StringView { }, "fps-frames"_sv, "Sets the number of rebuilt-BVH frames used for FPS measurement"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.fps_measurement_frames = parse_arg_nonnegative_u64(args[i + 1]); });

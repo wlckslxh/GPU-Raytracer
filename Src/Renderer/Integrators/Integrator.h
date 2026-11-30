@@ -235,7 +235,7 @@ struct Integrator {
 
 	enum class ExperimentState : uint8_t {
 		IDLE,
-		PREPARING_BVH8,
+		PREPARING_WIDE_BVH,
 		COLLECTING_COUNTERS,
 		WARMING_UP_FPS,
 		MEASURING_FPS,
@@ -255,6 +255,7 @@ struct Integrator {
 	bool russian_roulette_before_counter_collection = true;
 	uint64_t guRDTCThreshold = 32ull;
 	BVHType source_bvh_type = BVHType::BVH;
+	BVHType target_wide_bvh_type = BVHType::BVH8;
 
 	Integrator(Scene & scene) : scene(scene) {
 		source_bvh_type = cpu_config.bvh_type;
@@ -270,7 +271,18 @@ struct Integrator {
 			IO::print("Quaternion single-ray counter mode requires --counter-quaternions-per-position greater than zero.\n"_sv);
 			IO::exit(1);
 		}
-		if (cpu_config.enable_bvh2_to_bvh8_experiment) {
+		if (cpu_config.enable_bvh2_to_bvh8_experiment && cpu_config.enable_bvh2_to_bvh4_experiment) {
+			IO::print("Only one of --bvh2-to-bvh4-experiment and --bvh2-to-bvh8-experiment may be enabled.\n"_sv);
+			IO::exit(1);
+		}
+		const bool wide_bvh_experiment =
+			cpu_config.enable_bvh2_to_bvh8_experiment || cpu_config.enable_bvh2_to_bvh4_experiment;
+		if (wide_bvh_experiment) {
+			target_wide_bvh_type = cpu_config.enable_bvh2_to_bvh4_experiment ? BVHType::BVH4 : BVHType::BVH8;
+			if (target_wide_bvh_type == BVHType::BVH4 && guRDTC) {
+				IO::print("Gu RDTC is currently supported only by the BVH8 experiment path.\n"_sv);
+				IO::exit(1);
+			}
 			// A geometric collapse does not consume traversal counters. Do not run
 			// the BVH2 collection pass or allocate its counter buffers in that case.
 			counter_mode = cpu_config.enable_bvh_counter_collection && (counterCollapse || guRDTC);
@@ -286,7 +298,7 @@ struct Integrator {
 				gpu_config.num_bounces = cpu_config.measurement_bounces;
 				// Geometry uploads exist only after cuda_init, so conversion is
 				// deferred to the first Pathtracer::render call.
-				experiment_state = ExperimentState::PREPARING_BVH8;
+				experiment_state = ExperimentState::PREPARING_WIDE_BVH;
 			}
 		}
 		CUDACALL(cuStreamCreate(&memory_stream, CU_STREAM_NON_BLOCKING));

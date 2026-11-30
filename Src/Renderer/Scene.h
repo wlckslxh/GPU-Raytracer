@@ -61,7 +61,14 @@ struct Scene {
 	float               cached_counter_quaternion_horizon_power = -1.0f;
 	float               cached_counter_quaternion_horizon_mix = -1.0f;
 	CounterQuaternionRollMode cached_counter_quaternion_roll_mode = CounterQuaternionRollMode::UNIFORM;
+	uint64_t            cached_counter_quaternion_position_count = 0;
+	float               cached_counter_quaternion_yaw_degrees = -1.0f;
+	float               cached_counter_quaternion_pitch_degrees = -1.0f;
+	CounterQuaternionDistribution cached_fps_quaternion_distribution = CounterQuaternionDistribution::UNIFORM;
 	CounterQuaternionRollMode cached_fps_quaternion_roll_mode = CounterQuaternionRollMode::UNIFORM;
+	uint64_t            cached_fps_quaternion_position_count = 0;
+	float               cached_fps_quaternion_yaw_degrees = -1.0f;
+	float               cached_fps_quaternion_pitch_degrees = -1.0f;
 	Vector3             counter_camera_target;
 	bool                has_counter_camera_target = false;
 	Array<CameraKeyframe> camera_keyframes;
@@ -83,10 +90,11 @@ struct Scene {
 	bool set_uniform_quaternion_counter_sample(
 		uint64_t render_index, uint64_t position_count, uint64_t quaternion_count,
 		CounterQuaternionDistribution distribution, float horizon_power, float horizon_mix,
-		CounterQuaternionRollMode roll_mode);
+		CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees);
 	bool set_uniform_quaternion_fps_sample(
 		uint64_t quaternion_index, uint64_t position_index, uint64_t position_count,
-		uint64_t quaternion_count, CounterQuaternionRollMode roll_mode);
+		uint64_t quaternion_count, CounterQuaternionDistribution distribution,
+		CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees);
 	bool set_camera_keyframe_time(float time);
 	bool set_camera_keyframe_sample(uint64_t sample_index, uint64_t sample_count);
 

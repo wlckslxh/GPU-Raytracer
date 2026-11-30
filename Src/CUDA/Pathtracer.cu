@@ -165,13 +165,13 @@ extern "C" __global__ void kernel_generate(int sample_index, int pixel_offset, i
 }
 
 extern "C" __global__ void kernel_generate_quaternion_counter(
-	int path_index_base, int direction_offset, int ray_count) {
+	int path_index_base, int direction_base, int direction_offset, int ray_count) {
 	int index = blockIdx.x * blockDim.x + threadIdx.x;
 	if (index >= ray_count) return;
 
 	// Directions are generated once from the fixed host-side Shoemake
 	// quaternions. All rays in this launch share the current path position.
-	float3 direction = quaternion_counter_directions[direction_offset + index].direction;
+	float3 direction = quaternion_counter_directions[direction_base + direction_offset + index].direction;
 
 	TraceBuffer * ray_buffer_trace = get_ray_buffer_trace(0);
 	ray_buffer_trace->traversal_data.ray_origin.set(index, camera.position);

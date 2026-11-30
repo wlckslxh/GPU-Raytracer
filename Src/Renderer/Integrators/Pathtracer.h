@@ -336,7 +336,7 @@ struct Pathtracer final : Integrator {
 	void calc_light_mesh_weights();
 	void upload_punctual_lights();
 	void upload_directional_lights();
-	void begin_bvh8_measurement();
+	void begin_wide_bvh_measurement();
 	void write_experiment_fps_csv() const;
 	void write_experiment_fps_rotations_csv() const;
 	void write_bounce_ray_counts_csv() const;
