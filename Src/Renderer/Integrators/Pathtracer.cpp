@@ -21,7 +21,9 @@
 
 void Pathtracer::write_experiment_fps_csv() const {
 	const uint64_t measured_frame_count = cpu_config.fps_measurement_frames *
-		uint64_t(Math::max(cpu_config.fps_uniform_quaternion_count, 1));
+		uint64_t(Math::max(cpu_config.fps_uniform_quaternion_count, 1)) *
+		(cpu_config.use_enclosed_camera_views
+			? uint64_t(Math::max(scene.enclosed_camera_views.size(), size_t(1))) : 1ull);
 	const char * source_bvh = "unknown";
 	switch (source_bvh_type) {
 		case BVHType::BVH:  source_bvh = "sah";  break;
@@ -196,14 +198,33 @@ void Pathtracer::write_experiment_fps_rotations_csv() const {
 		return;
 	}
 
-	std::fprintf(file, "scene,experiment_tag,rotation_index,qx,qy,qz,qw,frames,total_time_ms,fps\n");
+	const bool enclosed_grid = cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0;
+	const size_t rotation_count = size_t(cpu_config.fps_uniform_quaternion_count);
+	const bool position_window =
+		cpu_config.fps_quaternion_distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION ||
+		cpu_config.fps_quaternion_distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
+	std::fprintf(file, enclosed_grid
+		? "scene,experiment_tag,station_index,rotation_index,qx,qy,qz,qw,frames,total_time_ms,fps\n"
+		: "scene,experiment_tag,rotation_index,qx,qy,qz,qw,frames,total_time_ms,fps\n");
 	for (size_t i = 0; i < fps_rotation_values.size(); ++i) {
-		const Quaternion & q = scene.uniform_fps_quaternions[i];
-		std::fprintf(file, "%s,%s,%zu,%.9g,%.9g,%.9g,%.9g,%llu,%.6f,%.6f\n",
-			scene_name.c_str(), tag.c_str(), i,
-			double(q.x), double(q.y), double(q.z), double(q.w),
-			static_cast<unsigned long long>(cpu_config.fps_measurement_frames),
-			fps_rotation_times_ms[i], double(fps_rotation_values[i]));
+		const size_t station_index = enclosed_grid ? i / rotation_count : 0;
+		const size_t rotation_index = enclosed_grid ? i % rotation_count : i;
+		const size_t quaternion_index = enclosed_grid && position_window
+			? station_index * rotation_count + rotation_index : rotation_index;
+		const Quaternion & q = scene.uniform_fps_quaternions[quaternion_index];
+		if (enclosed_grid) {
+			std::fprintf(file, "%s,%s,%zu,%zu,%.9g,%.9g,%.9g,%.9g,%llu,%.6f,%.6f\n",
+				scene_name.c_str(), tag.c_str(), station_index, rotation_index,
+				double(q.x), double(q.y), double(q.z), double(q.w),
+				static_cast<unsigned long long>(cpu_config.fps_measurement_frames),
+				fps_rotation_times_ms[i], double(fps_rotation_values[i]));
+		} else {
+			std::fprintf(file, "%s,%s,%zu,%.9g,%.9g,%.9g,%.9g,%llu,%.6f,%.6f\n",
+				scene_name.c_str(), tag.c_str(), rotation_index,
+				double(q.x), double(q.y), double(q.z), double(q.w),
+				static_cast<unsigned long long>(cpu_config.fps_measurement_frames),
+				fps_rotation_times_ms[i], double(fps_rotation_values[i]));
+		}
 	}
 	std::fclose(file);
 	IO::print("Wrote per-rotation FPS CSV: {}\n"_sv, filename.string().c_str());
@@ -449,7 +470,8 @@ void Pathtracer::init_quaternion_counter_directions() {
 		cpu_config.counter_quaternion_horizon_mix,
 		cpu_config.counter_quaternion_roll_mode,
 		cpu_config.counter_single_ray_valid_yaw_degrees,
-		cpu_config.counter_single_ray_valid_pitch_degrees)) {
+		cpu_config.counter_single_ray_valid_pitch_degrees,
+		cpu_config.use_enclosed_camera_views)) {
 		IO::print("WARNING: Could not prepare quaternion counter directions.\n"_sv);
 		return;
 	}
@@ -457,14 +479,22 @@ void Pathtracer::init_quaternion_counter_directions() {
 	const bool position_window =
 		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION ||
 		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
+	const uint64_t source_position_count = cpu_config.use_enclosed_camera_views
+		? uint64_t(scene.enclosed_camera_views.size()) : cpu_config.counter_collection_frames;
 	const uint64_t stored_direction_count = quaternion_count *
 		(position_window ? cpu_config.counter_collection_frames : 1ull);
 	std::vector<QuaternionCounterDirection> directions;
 	directions.reserve(size_t(stored_direction_count));
-	for (uint64_t i = 0; i < stored_direction_count; ++i) {
-		const Vector3 direction = Vector3::normalize(
-			scene.uniform_counter_quaternions[i] * Vector3(0.0f, 0.0f, -1.0f));
-		directions.push_back({ float3 { direction.x, direction.y, direction.z } });
+	for (uint64_t position_index = 0; position_index < (position_window ? cpu_config.counter_collection_frames : 1ull); ++position_index) {
+		const uint64_t source_position_index = cpu_config.use_enclosed_camera_views
+			? position_index % source_position_count : position_index;
+		for (uint64_t quaternion_index = 0; quaternion_index < quaternion_count; ++quaternion_index) {
+			const uint64_t stored_index = position_window
+				? source_position_index * quaternion_count + quaternion_index : quaternion_index;
+			const Vector3 direction = Vector3::normalize(
+				scene.uniform_counter_quaternions[stored_index] * Vector3(0.0f, 0.0f, -1.0f));
+			directions.push_back({ float3 { direction.x, direction.y, direction.z } });
+		}
 	}
 
 	ptr_quaternion_counter_directions = CUDAMemory::malloc(directions.data(), directions.size());
@@ -1334,6 +1364,7 @@ void Pathtracer::begin_wide_bvh_measurement() {
 	CUDAMemory::memset_async(ptr_counter_mode, counter_mode, 1, memory_stream);
 	measuringFrame = 0;
 	fps_rotation_index = 0;
+	fps_station_index = 0;
 	total_frame_time_ms = 0.0;
 	fps_rotation_times_ms.clear();
 	fps_rotation_values.clear();
@@ -1594,7 +1625,14 @@ void Pathtracer::render() {
 
 		if (!gpu_config.enable_svgf) {
 			event_pool.record(&event_desc_accumulate);
-			kernel_accumulate.execute(float(path_sample_index));
+			// Counter collection intentionally moves the camera between render
+			// frames. Do not average unrelated views into the presentation buffer;
+			// only accumulate the samples that belong to this camera frame. This
+			// affects display output only--the traversal counters were collected by
+			// the path kernels above and remain cumulative across counter frames.
+			const float accumulation_sample_count = experiment_state == ExperimentState::COLLECTING_COUNTERS
+				? float(local_sample + 1) : float(path_sample_index);
+			kernel_accumulate.execute(accumulation_sample_count);
 			// Accumulation and this clear must stay ordered with the path kernels.
 			aovs_clear_to_zero(nullptr);
 		}
@@ -1696,15 +1734,39 @@ void Pathtracer::render() {
 			const float segment_fps = total_frame_time_ms > 0.0
 				? float(1000.0 * double(cpu_config.fps_measurement_frames) / total_frame_time_ms)
 				: 0.0f;
+			bool has_more_fps_segments = false;
 			if (cpu_config.fps_uniform_quaternion_count > 0) {
+				const bool enclosed_grid = cpu_config.use_enclosed_camera_views &&
+					scene.enclosed_camera_views.size() > 0;
+				const uint64_t rotation_count = uint64_t(cpu_config.fps_uniform_quaternion_count);
+				const uint64_t station_count = enclosed_grid
+					? uint64_t(scene.enclosed_camera_views.size()) : 1ull;
 				fps_rotation_times_ms.push_back(total_frame_time_ms);
 				fps_rotation_values.push_back(segment_fps);
-				IO::print("Experiment FPS rotation B{}: {} ({} frames, {} ms)\n"_sv,
-					fps_rotation_index, segment_fps, cpu_config.fps_measurement_frames, total_frame_time_ms);
+				if (enclosed_grid) {
+					IO::print("Experiment FPS station S{} rotation B{}: {} ({} frames, {} ms)\n"_sv,
+						fps_station_index, fps_rotation_index, segment_fps,
+						cpu_config.fps_measurement_frames, total_frame_time_ms);
+				} else {
+					IO::print("Experiment FPS rotation B{}: {} ({} frames, {} ms)\n"_sv,
+						fps_rotation_index, segment_fps, cpu_config.fps_measurement_frames, total_frame_time_ms);
+				}
 
-				if (++fps_rotation_index < uint64_t(cpu_config.fps_uniform_quaternion_count)) {
+				++fps_rotation_index;
+				if (fps_rotation_index >= rotation_count && enclosed_grid) {
+					fps_rotation_index = 0;
+					++fps_station_index;
+				}
+				has_more_fps_segments = enclosed_grid
+					? fps_station_index < station_count
+					: fps_rotation_index < rotation_count;
+				if (has_more_fps_segments) {
 					measuringFrame = 0;
 					total_frame_time_ms = 0.0;
+					// A station/rotation pair is an independent timing block. Give every
+					// block the same warmup budget before its measured frames.
+					experiment_state = cpu_config.fps_warmup_frames > 0
+						? ExperimentState::WARMING_UP_FPS : ExperimentState::MEASURING_FPS;
 				} else {
 					double aggregate_time_ms = 0.0;
 					for (double rotation_time_ms : fps_rotation_times_ms) aggregate_time_ms += rotation_time_ms;
@@ -1712,8 +1774,24 @@ void Pathtracer::render() {
 					const uint64_t aggregate_frames = cpu_config.fps_measurement_frames * fps_rotation_values.size();
 					experiment_fps = aggregate_time_ms > 0.0
 						? float(1000.0 * double(aggregate_frames) / aggregate_time_ms) : 0.0f;
-					IO::print("Experiment FPS: {} ({} frames, {} ms; {} fixed rotations)\n"_sv,
-						experiment_fps, aggregate_frames, aggregate_time_ms, fps_rotation_values.size());
+					if (enclosed_grid) {
+						for (uint64_t rotation_index = 0; rotation_index < rotation_count; ++rotation_index) {
+							double rotation_time_ms = 0.0;
+							for (uint64_t station_index = 0; station_index < station_count; ++station_index) {
+								rotation_time_ms += fps_rotation_times_ms[size_t(station_index * rotation_count + rotation_index)];
+							}
+							const uint64_t rotation_frames = cpu_config.fps_measurement_frames * station_count;
+							const float rotation_fps = rotation_time_ms > 0.0
+								? float(1000.0 * double(rotation_frames) / rotation_time_ms) : 0.0f;
+							IO::print("Experiment FPS rotation B{}: {} ({} frames across {} stations, {} ms)\n"_sv,
+								rotation_index, rotation_fps, rotation_frames, station_count, rotation_time_ms);
+						}
+						IO::print("Experiment FPS: {} ({} frames, {} ms; {} stations x {} rotations)\n"_sv,
+							experiment_fps, aggregate_frames, aggregate_time_ms, station_count, rotation_count);
+					} else {
+						IO::print("Experiment FPS: {} ({} frames, {} ms; {} fixed rotations)\n"_sv,
+							experiment_fps, aggregate_frames, aggregate_time_ms, fps_rotation_values.size());
+					}
 				}
 			} else {
 				experiment_fps = segment_fps;
@@ -1721,8 +1799,7 @@ void Pathtracer::render() {
 					experiment_fps, cpu_config.fps_measurement_frames, total_frame_time_ms);
 			}
 
-			if (cpu_config.fps_uniform_quaternion_count > 0 &&
-				fps_rotation_index < uint64_t(cpu_config.fps_uniform_quaternion_count)) {
+			if (cpu_config.fps_uniform_quaternion_count > 0 && has_more_fps_segments) {
 				// Reuse the already collapsed BVH and continue directly with the
 				// next fixed rotation. The profiler remains active across all segments.
 			} else {

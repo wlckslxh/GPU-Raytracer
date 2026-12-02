@@ -244,6 +244,7 @@ struct Integrator {
 	ExperimentState experiment_state = ExperimentState::IDLE;
 	uint64_t measuringFrame = 0;
 	uint64_t fps_rotation_index = 0;
+	uint64_t fps_station_index = 0;
 	double total_frame_time_ms = 0.0;
 	float experiment_fps = 0.0f;
 	bool experiment_finished = false;

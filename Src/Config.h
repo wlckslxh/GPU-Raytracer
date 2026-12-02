@@ -93,6 +93,11 @@ struct CPUConfig {
 	// Keep the historical FPS path by default. Experiments can opt into timing
 	// the same dedicated counter-camera path used for counter collection.
 	bool     use_dedicated_fps_camera_views = false;
+	// Use the manifest's discrete enclosed_camera_views as fixed stations for
+	// counter collection and FPS quaternion validation. Stations are cycled;
+	// positions and rotations are never interpolated. This is opt-in so all
+	// historical camera_keyframes/counter_camera_views experiments are unchanged.
+	bool     use_enclosed_camera_views = false;
 	// Records the number of camera/path rays traced at every bounce while the
 	// source BVH2 is active. This is a measurement-only mode: it stops after
 	// collection and does not collapse to BVH8.

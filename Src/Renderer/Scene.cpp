@@ -102,6 +102,17 @@ void load_scene_manifest(Scene & scene, const String & manifest_filename) {
 			scene.counter_camera_views.push_back(view);
 		}
 	}
+	if (has_member(manifest, "enclosed_camera_views") && manifest["enclosed_camera_views"].is_array()) {
+		for (const json & value : manifest["enclosed_camera_views"]) {
+			CameraPreset view;
+			if (!value.is_object() || !has_member(value, "position") || !has_member(value, "rotation") ||
+				!read_vec3(value["position"], view.position) || !read_quaternion(value["rotation"], view.rotation)) {
+				IO::print("WARNING: Ignoring invalid enclosed camera view in '{}'\n"_sv, manifest_filename);
+				continue;
+			}
+			scene.enclosed_camera_views.push_back(view);
+		}
+	}
 	if (has_member(manifest, "counter_camera_target")) {
 		if (read_vec3(manifest["counter_camera_target"], scene.counter_camera_target)) {
 			scene.has_counter_camera_target = true;
@@ -179,7 +190,7 @@ Quaternion canonicalize_quaternion(Quaternion rotation) {
 
 } // namespace
 
-Scene::Scene(Allocator * allocator) : allocator(allocator), asset_manager(allocator), camera(Math::deg_to_rad(85.0f)), meshes(allocator), punctual_lights(allocator), directional_lights(allocator), camera_presets(allocator), counter_camera_views(allocator), uniform_counter_quaternions(allocator), uniform_fps_quaternions(allocator), camera_keyframes(allocator) {
+Scene::Scene(Allocator * allocator) : allocator(allocator), asset_manager(allocator), camera(Math::deg_to_rad(85.0f)), meshes(allocator), punctual_lights(allocator), directional_lights(allocator), camera_presets(allocator), counter_camera_views(allocator), enclosed_camera_views(allocator), uniform_counter_quaternions(allocator), uniform_fps_quaternions(allocator), camera_keyframes(allocator) {
 	LinearAllocator<MEGABYTES(4)> load_allocator;
 
 	for (int i = 0; i < cpu_config.scene_filenames.size(); i++) {
@@ -270,11 +281,28 @@ bool Scene::set_counter_camera_sample(uint64_t sample_index, uint64_t sample_cou
 	return true;
 }
 
+bool Scene::set_enclosed_camera_sample(uint64_t sample_index) {
+	if (enclosed_camera_views.size() == 0) return false;
+	const size_t station_index = static_cast<size_t>(sample_index % enclosed_camera_views.size());
+	camera.position = enclosed_camera_views[station_index].position;
+	camera.rotation = enclosed_camera_views[station_index].rotation;
+	return true;
+}
+
 bool Scene::set_uniform_quaternion_counter_sample(
 	uint64_t render_index, uint64_t position_count, uint64_t quaternion_count,
 	CounterQuaternionDistribution distribution, float horizon_power, float horizon_mix,
-	CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees) {
-	if (position_count == 0 || quaternion_count == 0 || camera_keyframes.size() == 0) return false;
+	CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees,
+	bool use_enclosed_views) {
+	if (position_count == 0 || quaternion_count == 0) return false;
+	if (use_enclosed_views ? enclosed_camera_views.size() == 0 : camera_keyframes.size() == 0) return false;
+	const uint64_t source_position_count = use_enclosed_views
+		? uint64_t(enclosed_camera_views.size()) : position_count;
+	auto set_source_sample = [&](uint64_t source_index) {
+		return use_enclosed_views
+			? set_enclosed_camera_sample(source_index)
+			: set_camera_keyframe_sample(source_index, position_count);
+	};
 
 	horizon_power = Math::max(horizon_power, 0.0f);
 	horizon_mix = Math::clamp(horizon_mix, 0.0f, 1.0f);
@@ -283,13 +311,14 @@ bool Scene::set_uniform_quaternion_counter_sample(
 	const bool path_window = distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION;
 	const bool world_pitch_window = distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
 	const bool position_window = path_window || world_pitch_window;
-	const uint64_t stored_quaternion_count = quaternion_count * (position_window ? position_count : 1ull);
+	const uint64_t stored_quaternion_count = quaternion_count * (position_window ? source_position_count : 1ull);
 	const bool sampling_changed =
 		cached_counter_quaternion_distribution != distribution ||
 		cached_counter_quaternion_horizon_power != horizon_power ||
 		cached_counter_quaternion_horizon_mix != horizon_mix ||
 		cached_counter_quaternion_roll_mode != roll_mode ||
-		cached_counter_quaternion_position_count != position_count ||
+		cached_counter_quaternion_position_count != source_position_count ||
+		cached_counter_quaternion_enclosed_views != use_enclosed_views ||
 		cached_counter_quaternion_yaw_degrees != path_yaw_degrees ||
 		cached_counter_quaternion_pitch_degrees != path_pitch_degrees;
 	if (uniform_counter_quaternions.size() != stored_quaternion_count || sampling_changed) {
@@ -299,7 +328,8 @@ bool Scene::set_uniform_quaternion_counter_sample(
 		cached_counter_quaternion_horizon_power = horizon_power;
 		cached_counter_quaternion_horizon_mix = horizon_mix;
 		cached_counter_quaternion_roll_mode = roll_mode;
-		cached_counter_quaternion_position_count = position_count;
+		cached_counter_quaternion_position_count = source_position_count;
+		cached_counter_quaternion_enclosed_views = use_enclosed_views;
 		cached_counter_quaternion_yaw_degrees = path_yaw_degrees;
 		cached_counter_quaternion_pitch_degrees = path_pitch_degrees;
 		// Keep the historical fixed-seed Shoemake path byte-for-byte equivalent
@@ -329,14 +359,16 @@ bool Scene::set_uniform_quaternion_counter_sample(
 		float maximum_accepted_yaw_degrees = 0.0f;
 		float maximum_accepted_pitch_degrees = 0.0f;
 		if (position_window) {
-			for (uint64_t position_index = 0; position_index < position_count; ++position_index) {
-				if (!set_camera_keyframe_sample(position_index, position_count)) return false;
+			for (uint64_t position_index = 0; position_index < source_position_count; ++position_index) {
+				if (!set_source_sample(position_index)) return false;
 				const Vector3 reference_forward = Vector3::normalize(
 					camera.rotation * Vector3(0.0f, 0.0f, -1.0f));
+				const Quaternion reference_rotation = use_enclosed_views && roll_mode == CounterQuaternionRollMode::WORLD_UP
+					? make_world_up_camera_rotation(reference_forward) : camera.rotation;
 				const Vector3 reference_right = Vector3::normalize(
-					camera.rotation * Vector3(1.0f, 0.0f, 0.0f));
+					reference_rotation * Vector3(1.0f, 0.0f, 0.0f));
 				const Vector3 reference_up = Vector3::normalize(
-					camera.rotation * Vector3(0.0f, 1.0f, 0.0f));
+					reference_rotation * Vector3(0.0f, 1.0f, 0.0f));
 				uint64_t accepted = 0;
 				while (accepted < quaternion_count) {
 					Quaternion rotation = sample_shoemake_quaternion(random, uniform);
@@ -417,14 +449,14 @@ bool Scene::set_uniform_quaternion_counter_sample(
 				quaternion_count, horizon_power, horizon_mix, roll_label);
 		} else if (distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION) {
 			IO::print("Prepared {} world-pitch camera quaternions ({} positions x {} accepted, unrestricted yaw, world pitch +/-{} degrees, maximum accepted pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
-				stored_quaternion_count, position_count, quaternion_count,
+				stored_quaternion_count, source_position_count, quaternion_count,
 				path_pitch_degrees, maximum_accepted_pitch_degrees,
 				proposal_count,
 				proposal_count > 0 ? float(stored_quaternion_count) / float(proposal_count) : 0.0f,
 				roll_label);
 		} else {
 			IO::print("Prepared {} path-conditioned quaternion samples ({} positions x {} accepted, yaw +/-{} degrees, pitch +/-{} degrees, maximum accepted yaw {}, pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
-				stored_quaternion_count, position_count, quaternion_count,
+				stored_quaternion_count, source_position_count, quaternion_count,
 				path_yaw_degrees, path_pitch_degrees,
 				maximum_accepted_yaw_degrees, maximum_accepted_pitch_degrees,
 				proposal_count,
@@ -441,8 +473,10 @@ bool Scene::set_uniform_quaternion_counter_sample(
 	const uint64_t position_index = render_index / quaternion_count;
 	const uint64_t quaternion_index = render_index % quaternion_count;
 	if (position_index >= position_count) return false;
-	if (!set_camera_keyframe_sample(position_index, position_count)) return false;
-	const uint64_t stored_index = (position_window ? position_index * quaternion_count : 0ull) + quaternion_index;
+	const uint64_t source_position_index = use_enclosed_views
+		? position_index % source_position_count : position_index;
+	if (!set_source_sample(source_position_index)) return false;
+	const uint64_t stored_index = (position_window ? source_position_index * quaternion_count : 0ull) + quaternion_index;
 	camera.rotation = uniform_counter_quaternions[stored_index];
 	return true;
 }
@@ -450,19 +484,29 @@ bool Scene::set_uniform_quaternion_counter_sample(
 bool Scene::set_uniform_quaternion_fps_sample(
 	uint64_t quaternion_index, uint64_t position_index, uint64_t position_count,
 	uint64_t quaternion_count, CounterQuaternionDistribution distribution,
-	CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees) {
-	if (position_count == 0 || quaternion_count == 0 || quaternion_index >= quaternion_count || camera_keyframes.size() == 0) return false;
+	CounterQuaternionRollMode roll_mode, float path_yaw_degrees, float path_pitch_degrees,
+	bool use_enclosed_views) {
+	if (position_count == 0 || quaternion_count == 0 || quaternion_index >= quaternion_count) return false;
+	if (use_enclosed_views ? enclosed_camera_views.size() == 0 : camera_keyframes.size() == 0) return false;
+	const uint64_t source_position_count = use_enclosed_views
+		? uint64_t(enclosed_camera_views.size()) : position_count;
+	auto set_source_sample = [&](uint64_t source_index) {
+		return use_enclosed_views
+			? set_enclosed_camera_sample(source_index)
+			: set_camera_keyframe_sample(source_index, position_count);
+	};
 
 	path_yaw_degrees = Math::clamp(path_yaw_degrees, 0.1f, 180.0f);
 	path_pitch_degrees = Math::clamp(path_pitch_degrees, 0.1f, 90.0f);
 	const bool path_window = distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION;
 	const bool world_pitch_window = distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
 	const bool position_window = path_window || world_pitch_window;
-	const uint64_t stored_quaternion_count = quaternion_count * (position_window ? position_count : 1ull);
+	const uint64_t stored_quaternion_count = quaternion_count * (position_window ? source_position_count : 1ull);
 	const bool sampling_changed =
 		cached_fps_quaternion_distribution != distribution ||
 		cached_fps_quaternion_roll_mode != roll_mode ||
-		cached_fps_quaternion_position_count != position_count ||
+		cached_fps_quaternion_position_count != source_position_count ||
+		cached_fps_quaternion_enclosed_views != use_enclosed_views ||
 		cached_fps_quaternion_yaw_degrees != path_yaw_degrees ||
 		cached_fps_quaternion_pitch_degrees != path_pitch_degrees;
 	if (uniform_fps_quaternions.size() != stored_quaternion_count || sampling_changed) {
@@ -470,7 +514,8 @@ bool Scene::set_uniform_quaternion_fps_sample(
 		uniform_fps_quaternions.reserve(stored_quaternion_count);
 		cached_fps_quaternion_distribution = distribution;
 		cached_fps_quaternion_roll_mode = roll_mode;
-		cached_fps_quaternion_position_count = position_count;
+		cached_fps_quaternion_position_count = source_position_count;
+		cached_fps_quaternion_enclosed_views = use_enclosed_views;
 		cached_fps_quaternion_yaw_degrees = path_yaw_degrees;
 		cached_fps_quaternion_pitch_degrees = path_pitch_degrees;
 		// Deliberately independent from the counter-training quaternion seed.
@@ -480,14 +525,16 @@ bool Scene::set_uniform_quaternion_fps_sample(
 		float maximum_accepted_yaw_degrees = 0.0f;
 		float maximum_accepted_pitch_degrees = 0.0f;
 		if (position_window) {
-			for (uint64_t sample_position = 0; sample_position < position_count; ++sample_position) {
-				if (!set_camera_keyframe_sample(sample_position, position_count)) return false;
+			for (uint64_t sample_position = 0; sample_position < source_position_count; ++sample_position) {
+				if (!set_source_sample(sample_position)) return false;
 				const Vector3 reference_forward = Vector3::normalize(
 					camera.rotation * Vector3(0.0f, 0.0f, -1.0f));
+				const Quaternion reference_rotation = use_enclosed_views && roll_mode == CounterQuaternionRollMode::WORLD_UP
+					? make_world_up_camera_rotation(reference_forward) : camera.rotation;
 				const Vector3 reference_right = Vector3::normalize(
-					camera.rotation * Vector3(1.0f, 0.0f, 0.0f));
+					reference_rotation * Vector3(1.0f, 0.0f, 0.0f));
 				const Vector3 reference_up = Vector3::normalize(
-					camera.rotation * Vector3(0.0f, 1.0f, 0.0f));
+					reference_rotation * Vector3(0.0f, 1.0f, 0.0f));
 				uint64_t accepted = 0;
 				while (accepted < quaternion_count) {
 					Quaternion rotation = sample_shoemake_quaternion(random, uniform);
@@ -556,7 +603,7 @@ bool Scene::set_uniform_quaternion_fps_sample(
 		}
 		if (path_window) {
 			IO::print("Prepared {} independent path-conditioned FPS rotations ({} positions x {} accepted, yaw +/-{} degrees, pitch +/-{} degrees, maximum accepted yaw {}, pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
-				stored_quaternion_count, position_count, quaternion_count,
+				stored_quaternion_count, source_position_count, quaternion_count,
 				path_yaw_degrees, path_pitch_degrees,
 				maximum_accepted_yaw_degrees, maximum_accepted_pitch_degrees,
 				proposal_count,
@@ -564,7 +611,7 @@ bool Scene::set_uniform_quaternion_fps_sample(
 				roll_mode == CounterQuaternionRollMode::UNIFORM ? "uniform roll" : "world-up zero roll");
 		} else if (world_pitch_window) {
 			IO::print("Prepared {} independent world-pitch FPS rotations ({} positions x {} accepted, unrestricted yaw, world pitch +/-{} degrees, maximum accepted pitch {}, {} proposals, acceptance {}, fixed seed, {}).\n"_sv,
-				stored_quaternion_count, position_count, quaternion_count,
+				stored_quaternion_count, source_position_count, quaternion_count,
 				path_pitch_degrees, maximum_accepted_pitch_degrees,
 				proposal_count,
 				proposal_count > 0 ? float(stored_quaternion_count) / float(proposal_count) : 0.0f,
@@ -578,8 +625,10 @@ bool Scene::set_uniform_quaternion_fps_sample(
 			sum_fps_world_up_alignment / double(stored_quaternion_count));
 	}
 
-	if (!set_camera_keyframe_sample(position_index, position_count)) return false;
-	const uint64_t stored_index = (position_window ? position_index * quaternion_count : 0ull) + quaternion_index;
+	const uint64_t source_position_index = use_enclosed_views
+		? position_index % source_position_count : position_index;
+	if (!set_source_sample(source_position_index)) return false;
+	const uint64_t stored_index = (position_window ? source_position_index * quaternion_count : 0ull) + quaternion_index;
 	camera.rotation = uniform_fps_quaternions[stored_index];
 	return true;
 }

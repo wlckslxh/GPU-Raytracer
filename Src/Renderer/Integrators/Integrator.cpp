@@ -762,7 +762,14 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 							: cpu_config.counter_camera_valid_yaw_degrees,
 						cpu_config.counter_quaternion_single_ray
 							? cpu_config.counter_single_ray_valid_pitch_degrees
-							: cpu_config.counter_camera_valid_pitch_degrees);
+							: cpu_config.counter_camera_valid_pitch_degrees,
+					cpu_config.use_enclosed_camera_views);
+				} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
+					if (bvh_counter_dumped == 0) {
+						IO::print("Using {} fixed enclosed counter stations without interpolation.\n"_sv,
+							scene.enclosed_camera_views.size());
+					}
+					invalidated_camera |= scene.set_enclosed_camera_sample(bvh_counter_dumped);
 				} else if (cpu_config.use_dedicated_counter_camera_views && scene.counter_camera_views.size() > 0) {
 					invalidated_camera |= scene.set_counter_camera_sample(
 						bvh_counter_dumped, cpu_config.counter_collection_frames);
@@ -783,12 +790,17 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 			// Warm up with a fixed camera, then restart the measured path at 0.
 			if (cpu_config.fps_uniform_quaternion_count > 0) {
 				invalidated_camera |= scene.set_uniform_quaternion_fps_sample(
-					0, 0, cpu_config.fps_measurement_frames,
+					fps_rotation_index,
+					cpu_config.use_enclosed_camera_views ? fps_station_index : 0,
+					cpu_config.fps_measurement_frames,
 					uint64_t(cpu_config.fps_uniform_quaternion_count),
 					cpu_config.fps_quaternion_distribution,
 					cpu_config.fps_quaternion_roll_mode,
 					cpu_config.fps_camera_valid_yaw_degrees,
-					cpu_config.fps_camera_valid_pitch_degrees);
+					cpu_config.fps_camera_valid_pitch_degrees,
+					cpu_config.use_enclosed_camera_views);
+			} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
+				invalidated_camera |= scene.set_enclosed_camera_sample(0);
 			} else if (cpu_config.use_dedicated_fps_camera_views && scene.counter_camera_views.size() > 0) {
 				invalidated_camera |= scene.set_counter_camera_sample(0, cpu_config.fps_measurement_frames);
 			} else {
@@ -798,12 +810,17 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 		case ExperimentState::MEASURING_FPS:
 			if (cpu_config.fps_uniform_quaternion_count > 0) {
 				invalidated_camera |= scene.set_uniform_quaternion_fps_sample(
-					fps_rotation_index, measuringFrame, cpu_config.fps_measurement_frames,
+					fps_rotation_index,
+					cpu_config.use_enclosed_camera_views ? fps_station_index : measuringFrame,
+					cpu_config.fps_measurement_frames,
 					uint64_t(cpu_config.fps_uniform_quaternion_count),
 					cpu_config.fps_quaternion_distribution,
 					cpu_config.fps_quaternion_roll_mode,
 					cpu_config.fps_camera_valid_yaw_degrees,
-					cpu_config.fps_camera_valid_pitch_degrees);
+					cpu_config.fps_camera_valid_pitch_degrees,
+					cpu_config.use_enclosed_camera_views);
+			} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
+				invalidated_camera |= scene.set_enclosed_camera_sample(measuringFrame);
 			} else if (cpu_config.use_dedicated_fps_camera_views && scene.counter_camera_views.size() > 0) {
 				invalidated_camera |= scene.set_counter_camera_sample(
 					measuringFrame, cpu_config.fps_measurement_frames);

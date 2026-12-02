@@ -103,9 +103,15 @@ struct GPUConfig {
 // BVH
 #define BVH_STACK_SIZE 32
 
+// Counter-aware BVH4 DP trees can remain substantially deeper than BVH8
+// trees. Keep their thread-local traversal stack separate so increasing it
+// does not change the established BVH2/BVH8 kernels or their measurements.
+#define BVH4_STACK_SIZE 128
+
 // Portion of the Stack that resides in Shared Memory
 #define SHARED_STACK_SIZE 8
 static_assert(SHARED_STACK_SIZE < BVH_STACK_SIZE, "Shared Stack size must be strictly smaller than total Stack size");
+static_assert(SHARED_STACK_SIZE < BVH4_STACK_SIZE, "Shared Stack size must be strictly smaller than the BVH4 Stack size");
 
 
 // Used to perform mouse interaction with objects in the scene

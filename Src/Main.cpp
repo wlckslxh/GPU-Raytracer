@@ -81,7 +81,7 @@ int main(int num_args, char ** args) {
 		//cpu_config.scene_filenames.push_back("Data/models_0930/bistrointerior_etc1s/Bistrointerior.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/intelSponza_mod_etc1s/intelSponza_mod.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/sanMiguel_etc1s/sanMiguel.json"_sv);
-		//cpu_config.scene_filenames.push_back("Data/models_0930/sponza_mod_etc1s/sponza_mod.json"_sv);
+		cpu_config.scene_filenames.push_back("Data/models_0930/sponza_mod_etc1s/sponza_mod.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/bistroexterior/bistroexterior.gltf"_sv);
 	}
 	if (cpu_config.sky_filename.is_empty()) {

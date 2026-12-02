@@ -61,4 +61,6 @@ private:
 	void set_child(int node_index, int slot, const AABB & aabb, int index, int count);
 	void invalidate_child(int node_index, int slot);
 	void initialize_root_trampoline();
+	int calculate_max_stack_entries(int node_index) const;
+	void print_stack_requirement(StringView method) const;
 };

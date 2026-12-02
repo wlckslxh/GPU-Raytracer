@@ -30,6 +30,31 @@ void BVH4Converter::initialize_root_trampoline() {
 	bvh4.nodes[1].get_count(0) = 0;
 }
 
+int BVH4Converter::calculate_max_stack_entries(int node_index) const {
+	const BVHNode4 & node = bvh4.nodes[node_index];
+	const int child_count = node.get_child_count();
+	int maximum = child_count;
+	for (int slot = 0; slot < child_count; ++slot) {
+		if (node.get_count(slot) > 0) continue;
+		const int child_index = node.get_index(slot);
+		ASSERT(child_index >= 0 && child_index < int(bvh4.nodes.size()));
+		// A ray may descend into this child while every sibling remains pending.
+		maximum = Math::max(maximum,
+			child_count - 1 + calculate_max_stack_entries(child_index));
+	}
+	return maximum;
+}
+
+void BVH4Converter::print_stack_requirement(StringView method) const {
+	const int required_entries = calculate_max_stack_entries(0);
+	IO::print("BVH4 {} conservative traversal-stack requirement: {} / {} entries.\n"_sv,
+		method, required_entries, BVH4_STACK_SIZE);
+	if (required_entries > BVH4_STACK_SIZE) {
+		IO::print("ERROR: BVH4 traversal stack is too small for the converted tree.\n"_sv);
+		IO::exit(1);
+	}
+}
+
 float BVH4Converter::counter_visit_cost(int node_index) const {
 	if (inverseRootCounter == 0.0) return 0.0f;
 	double probability = double(counter[node_index]) * inverseRootCounter;
@@ -101,6 +126,7 @@ void BVH4Converter::convert_greedy() {
 	nodeDepths.resize(bvh2.nodes.size());
 	calculate_depths(0, 0);
 	if (!bvh2.nodes[0].is_leaf()) collapse_greedy(0);
+	print_stack_requirement("Wald"_sv);
 }
 
 void BVH4Converter::collapse_greedy(int node_index) {
@@ -306,4 +332,5 @@ void BVH4Converter::convert_dp() {
 	}
 	initialize_root_trampoline();
 	ASSERT(bvh4.indices.size() == bvh2.indices.size());
+	print_stack_requirement("Ylitie"_sv);
 }
