@@ -139,6 +139,34 @@ struct CPUConfig {
 	// separate from the project's existing counter-aware heuristic.
 	bool     enable_gu_rdtc = false;
 	uint64_t gu_rdtc_threshold = 32ull;
+	// Logical hybrid RDTC encoded entirely as BVH8: important upper nodes may
+	// expand to eight children, while stopped binary subtrees are represented by
+	// two-child BVH8 nodes. This preserves the existing BVH8 GPU traversal.
+	bool     enable_gu_hybrid_bvh8 = false;
+	// Physical RDTC hybrid: only the threshold-qualified upper prefix is
+	// represented by compact variable-width nodes. Stopped children directly
+	// reference the original resident BVH2 and use binary traversal.
+	bool     enable_gu_hybrid_bvh2 = false;
+	// Match the paper's sparse probe protocol: the camera ray locates a surface
+	// without contributing counters, then exactly one continuation ray is
+	// counted. NEE shadow traversal and deeper bounces are excluded.
+	bool     enable_gu_paper_sampling = false;
+	// Gu et al. pre-rendering: trace one camera pixel per tile on each
+	// camera-keyframe sample, then build CBTC-RD from those Pass-test counts.
+	// The samples-per-pixel setting is independent of the timed render SPP so
+	// the paper's 32-sample setup and the renderer's SPP1 setup are both usable.
+	bool     enable_gu_sparse_pixel_sampling = false;
+	int      gu_sparse_tile_size = 16;
+	int      gu_sparse_samples_per_pixel = 32;
+	uint32_t gu_sparse_seed = 1u;
+	// Writes a separate end-to-end pipeline row containing sparse pre-render,
+	// BVH contraction/upload and timed-render costs.  This is independent from
+	// the historical FPS CSV schema so older experiment files remain appendable.
+	bool     enable_gu_pipeline_timing = false;
+	// Executes Gu's sampling pipeline independently for every camera frame:
+	// sparse BVH2 pre-render -> CBTC-RD contraction/upload -> full BVH8 render.
+	// The source BVH2 remains resident so the next frame can start from it.
+	bool     enable_gu_per_frame_pipeline = false;
 	// The collection pass and the timed render may intentionally use different
 	// path lengths.  This permits, for example, a primary-ray distribution to
 	// guide a full path-tracing measurement.

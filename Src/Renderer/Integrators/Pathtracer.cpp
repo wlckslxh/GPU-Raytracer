@@ -1,6 +1,7 @@
 #include "Pathtracer.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
@@ -73,7 +74,8 @@ void Pathtracer::write_experiment_fps_csv() const {
 		filename_stem += target_wide_bvh_type == BVHType::BVH4
 			? "_bvh2_to_bvh4_" : "_bvh2_to_bvh8_";
 		if (guRDTC) {
-			filename_stem += "gu_rdtc_t" + std::to_string(guRDTCThreshold) + "_";
+			filename_stem += cpu_config.enable_gu_hybrid_bvh8 ? "gu_hybrid_rdtc_t" : "gu_rdtc_t";
+			filename_stem += std::to_string(guRDTCThreshold) + "_";
 		} else {
 			filename_stem += "sweep_";
 		}
@@ -160,6 +162,176 @@ void Pathtracer::write_experiment_fps_csv() const {
 	std::fclose(file);
 
 	IO::print("Wrote experiment FPS CSV: {}\n"_sv, filename.string().c_str());
+}
+
+void Pathtracer::write_gu_pipeline_csv() const {
+	if (!cpu_config.enable_gu_pipeline_timing) return;
+
+	std::string scene_name = "scene";
+	if (cpu_config.scene_filenames.size() > 0) {
+		const std::string candidate = std::filesystem::path(cpu_config.scene_filenames[0].data()).stem().string();
+		if (!candidate.empty()) scene_name = candidate;
+	}
+	std::string tag = cpu_config.experiment_tag.is_empty() ? "untagged" : cpu_config.experiment_tag.c_str();
+	for (char & character : tag) {
+		const bool valid =
+			(character >= 'a' && character <= 'z') ||
+			(character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || character == '-' || character == '_';
+		if (!valid) character = '_';
+	}
+
+	const uint64_t measured_frame_count = cpu_config.fps_measurement_frames *
+		uint64_t(Math::max(cpu_config.fps_uniform_quaternion_count, 1));
+	const double render_and_contraction_ms = total_frame_time_ms + wide_bvh_contraction_time_ms;
+	const double end_to_end_ms = render_and_contraction_ms + gu_sparse_counter_time_ms;
+	const double fps_including_contraction = render_and_contraction_ms > 0.0
+		? 1000.0 * double(measured_frame_count) / render_and_contraction_ms : 0.0;
+	const double end_to_end_fps = end_to_end_ms > 0.0
+		? 1000.0 * double(measured_frame_count) / end_to_end_ms : 0.0;
+	const uint64_t tile_count = cpu_config.enable_gu_sparse_pixel_sampling
+		? uint64_t(Math::divide_round_up(screen_width, cpu_config.gu_sparse_tile_size)) *
+			uint64_t(Math::divide_round_up(screen_height, cpu_config.gu_sparse_tile_size))
+		: 0ull;
+
+	const std::filesystem::path directory = "statistics/gu_pipeline";
+	std::error_code error;
+	std::filesystem::create_directories(directory, error);
+	if (error) {
+		std::fprintf(stderr, "WARNING: Could not create Gu pipeline statistics directory: %s\n", error.message().c_str());
+		return;
+	}
+	const std::filesystem::path filename = directory / (scene_name + "_exp-" + tag + ".csv");
+	const bool write_header = !std::filesystem::exists(filename) || std::filesystem::file_size(filename, error) == 0;
+	FILE * file = nullptr;
+#ifdef _WIN32
+	fopen_s(&file, filename.string().c_str(), "ab");
+#else
+	file = fopen(filename.string().c_str(), "ab");
+#endif
+	if (!file) {
+		std::fprintf(stderr, "WARNING: Could not write Gu pipeline statistics file: %s\n", filename.string().c_str());
+		return;
+	}
+	if (write_header) {
+		std::fprintf(file,
+			"scene,experiment_tag,method,source_bvh,target_bvh,screen_width,screen_height,counter_frames,tile_size,tiles_per_frame,sparse_spp,sparse_seed,sparse_primary_paths,gu_threshold,counter_time_ms,contraction_upload_time_ms,render_frames,render_time_ms,render_only_fps,fps_including_contraction,end_to_end_fps\n");
+	}
+	std::fprintf(file,
+		"%s,%s,%s,%s,bvh8,%d,%d,%llu,%d,%llu,%d,%u,%llu,%llu,%.6f,%.6f,%llu,%.6f,%.6f,%.6f,%.6f\n",
+		scene_name.c_str(), tag.c_str(),
+		cpu_config.enable_gu_hybrid_bvh8
+			? "hybrid-rdtc-bvh8-sparse"
+			: (cpu_config.enable_gu_sparse_pixel_sampling ? "cbtc-rd-sparse" : "cbtc-sa"),
+		source_bvh_type == BVHType::SBVH ? "sbvh" : "sah",
+		screen_width, screen_height,
+		static_cast<unsigned long long>(cpu_config.enable_gu_sparse_pixel_sampling ? cpu_config.counter_collection_frames : 0ull),
+		cpu_config.enable_gu_sparse_pixel_sampling ? cpu_config.gu_sparse_tile_size : 0,
+		static_cast<unsigned long long>(tile_count),
+		cpu_config.enable_gu_sparse_pixel_sampling ? cpu_config.gu_sparse_samples_per_pixel : 0,
+		cpu_config.gu_sparse_seed,
+		static_cast<unsigned long long>(gu_sparse_primary_path_count),
+		static_cast<unsigned long long>(guRDTCThreshold),
+		gu_sparse_counter_time_ms, wide_bvh_contraction_time_ms,
+		static_cast<unsigned long long>(measured_frame_count), total_frame_time_ms,
+		static_cast<double>(experiment_fps), fps_including_contraction, end_to_end_fps);
+	std::fclose(file);
+
+	IO::print("Gu pipeline: counter {} ms, contraction/upload {} ms, render {} ms.\n"_sv,
+		gu_sparse_counter_time_ms, wide_bvh_contraction_time_ms, total_frame_time_ms);
+	IO::print("Gu pipeline FPS: render-only {}, including contraction {}, end-to-end {}.\n"_sv,
+		experiment_fps, fps_including_contraction, end_to_end_fps);
+	IO::print("Wrote Gu pipeline CSV: {}\n"_sv, filename.string().c_str());
+}
+
+void Pathtracer::write_gu_per_frame_pipeline_csv() const {
+	if (!cpu_config.enable_gu_per_frame_pipeline || gu_runtime_render_times_ms.empty()) return;
+	ASSERT(gu_runtime_sample_times_ms.size() == gu_runtime_render_times_ms.size());
+	ASSERT(gu_runtime_contraction_times_ms.size() == gu_runtime_render_times_ms.size());
+
+	std::string scene_name = "scene";
+	if (cpu_config.scene_filenames.size() > 0) {
+		const std::string candidate = std::filesystem::path(cpu_config.scene_filenames[0].data()).stem().string();
+		if (!candidate.empty()) scene_name = candidate;
+	}
+	std::string tag = cpu_config.experiment_tag.is_empty() ? "untagged" : cpu_config.experiment_tag.c_str();
+	for (char & character : tag) {
+		const bool valid =
+			(character >= 'a' && character <= 'z') ||
+			(character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || character == '-' || character == '_';
+		if (!valid) character = '_';
+	}
+
+	const std::filesystem::path directory = "statistics/gu_per_frame";
+	std::error_code error;
+	std::filesystem::create_directories(directory, error);
+	if (error) {
+		std::fprintf(stderr, "WARNING: Could not create Gu per-frame statistics directory: %s\n", error.message().c_str());
+		return;
+	}
+	const std::filesystem::path frame_filename = directory / (scene_name + "_exp-" + tag + "_frames.csv");
+	const char * gu_method = cpu_config.enable_gu_hybrid_bvh2
+		? "packed-hybrid-rdtc-bvh8-bvh2"
+		: (cpu_config.enable_gu_hybrid_bvh8 ? "hybrid-rdtc-bvh8" : "cbtc-rd-full-bvh8");
+	FILE * frame_file = nullptr;
+#ifdef _WIN32
+	fopen_s(&frame_file, frame_filename.string().c_str(), "wb");
+#else
+	frame_file = fopen(frame_filename.string().c_str(), "wb");
+#endif
+	if (!frame_file) return;
+	std::fprintf(frame_file,
+		"scene,experiment_tag,method,frame_index,sample_time_ms,contraction_upload_time_ms,full_render_time_ms,total_time_ms,render_only_fps,end_to_end_fps\n");
+	double sample_sum = 0.0;
+	double contraction_sum = 0.0;
+	double render_sum = 0.0;
+	for (size_t frame = 0; frame < gu_runtime_render_times_ms.size(); ++frame) {
+		const double sample_ms = gu_runtime_sample_times_ms[frame];
+		const double contraction_ms = gu_runtime_contraction_times_ms[frame];
+		const double render_ms = gu_runtime_render_times_ms[frame];
+		const double total_ms = sample_ms + contraction_ms + render_ms;
+		sample_sum += sample_ms;
+		contraction_sum += contraction_ms;
+		render_sum += render_ms;
+		std::fprintf(frame_file, "%s,%s,%s,%llu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+			scene_name.c_str(), tag.c_str(),
+			gu_method,
+			static_cast<unsigned long long>(frame),
+			sample_ms, contraction_ms, render_ms, total_ms,
+			render_ms > 0.0 ? 1000.0 / render_ms : 0.0,
+			total_ms > 0.0 ? 1000.0 / total_ms : 0.0);
+	}
+	std::fclose(frame_file);
+
+	const double frame_count = double(gu_runtime_render_times_ms.size());
+	const double total_sum = sample_sum + contraction_sum + render_sum;
+	const double render_only_fps = render_sum > 0.0 ? 1000.0 * frame_count / render_sum : 0.0;
+	const double end_to_end_fps = total_sum > 0.0 ? 1000.0 * frame_count / total_sum : 0.0;
+	const std::filesystem::path summary_filename = directory / (scene_name + "_exp-" + tag + "_summary.csv");
+	FILE * summary_file = nullptr;
+#ifdef _WIN32
+	fopen_s(&summary_file, summary_filename.string().c_str(), "wb");
+#else
+	summary_file = fopen(summary_filename.string().c_str(), "wb");
+#endif
+	if (summary_file) {
+		std::fprintf(summary_file,
+			"scene,experiment_tag,method,frames,avg_sample_time_ms,avg_contraction_upload_time_ms,avg_full_render_time_ms,avg_total_time_ms,render_only_fps,end_to_end_fps\n");
+		std::fprintf(summary_file, "%s,%s,%s,%llu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",
+			scene_name.c_str(), tag.c_str(),
+			gu_method,
+			static_cast<unsigned long long>(gu_runtime_render_times_ms.size()),
+			sample_sum / frame_count, contraction_sum / frame_count,
+			render_sum / frame_count, total_sum / frame_count,
+			render_only_fps, end_to_end_fps);
+		std::fclose(summary_file);
+	}
+	IO::print("Gu per-frame pipeline: sample avg {} ms, contraction/upload avg {} ms, full render avg {} ms.\n"_sv,
+		sample_sum / frame_count, contraction_sum / frame_count, render_sum / frame_count);
+	IO::print("Gu per-frame FPS: render-only {}, end-to-end {} ({} measured frames).\n"_sv,
+		render_only_fps, end_to_end_fps, gu_runtime_render_times_ms.size());
+	IO::print("Wrote Gu per-frame CSV: {}\n"_sv, summary_filename.string().c_str());
 }
 
 void Pathtracer::write_experiment_fps_rotations_csv() const {
@@ -643,11 +815,13 @@ void Pathtracer::init_module() {
 	kernel_average_dielectric  .init(&cuda_module, "kernel_average_dielectric");
 	kernel_average_conductor   .init(&cuda_module, "kernel_average_conductor");
 	kernel_generate            .init(&cuda_module, "kernel_generate");
+	kernel_generate_gu_sparse_pixel.init(&cuda_module, "kernel_generate_gu_sparse_pixel");
 	kernel_generate_vertex_counter.init(&cuda_module, "kernel_generate_vertex_counter");
 	kernel_generate_quaternion_counter.init(&cuda_module, "kernel_generate_quaternion_counter");
 	kernel_trace_bvh2          .init(&cuda_module, "kernel_trace_bvh2");
 	kernel_trace_bvh4          .init(&cuda_module, "kernel_trace_bvh4");
 	kernel_trace_bvh8          .init(&cuda_module, "kernel_trace_bvh8");
+	kernel_trace_gu_hybrid     .init(&cuda_module, "kernel_trace_gu_hybrid");
 	kernel_sort                .init(&cuda_module, "kernel_sort");
 	kernel_material_diffuse    .init(&cuda_module, "kernel_material_diffuse");
 	kernel_material_plastic    .init(&cuda_module, "kernel_material_plastic");
@@ -657,6 +831,7 @@ void Pathtracer::init_module() {
 	kernel_trace_shadow_bvh2   .init(&cuda_module, "kernel_trace_shadow_bvh2");
 	kernel_trace_shadow_bvh4   .init(&cuda_module, "kernel_trace_shadow_bvh4");
 	kernel_trace_shadow_bvh8   .init(&cuda_module, "kernel_trace_shadow_bvh8");
+	kernel_trace_shadow_gu_hybrid.init(&cuda_module, "kernel_trace_shadow_gu_hybrid");
 	kernel_svgf_reproject      .init(&cuda_module, "kernel_svgf_reproject");
 	kernel_svgf_variance       .init(&cuda_module, "kernel_svgf_variance");
 	kernel_svgf_atrous         .init(&cuda_module, "kernel_svgf_atrous");
@@ -679,6 +854,7 @@ void Pathtracer::init_module() {
 	kernel_average_dielectric  .set_block_dim(256, 1, 1);
 	kernel_average_conductor   .set_block_dim(256, 1, 1);
 	kernel_generate            .set_block_dim(256, 1, 1);
+	kernel_generate_gu_sparse_pixel.set_block_dim(256, 1, 1);
 	kernel_generate_vertex_counter.set_block_dim(256, 1, 1);
 	kernel_generate_quaternion_counter.set_block_dim(256, 1, 1);
 	kernel_sort                .set_block_dim(256, 1, 1);
@@ -701,9 +877,11 @@ void Pathtracer::init_module() {
 	kernel_trace_calc_grid_and_block_size<4>(kernel_trace_bvh2);
 	kernel_trace_calc_grid_and_block_size<4>(kernel_trace_bvh4);
 	kernel_trace_calc_grid_and_block_size<8>(kernel_trace_bvh8);
+	kernel_trace_calc_grid_and_block_size<4>(kernel_trace_gu_hybrid);
 	kernel_trace_calc_grid_and_block_size<4>(kernel_trace_shadow_bvh2);
 	kernel_trace_calc_grid_and_block_size<4>(kernel_trace_shadow_bvh4);
 	kernel_trace_calc_grid_and_block_size<8>(kernel_trace_shadow_bvh8);
+	kernel_trace_calc_grid_and_block_size<4>(kernel_trace_shadow_gu_hybrid);
 
 	kernel_integrate_dielectric.set_grid_dim(Math::divide_round_up(LUT_DIELECTRIC_DIM_IOR * LUT_DIELECTRIC_DIM_ROUGHNESS * LUT_DIELECTRIC_DIM_COS_THETA, kernel_integrate_dielectric.block_dim_x), 1, 1);
 	kernel_average_dielectric  .set_grid_dim(Math::divide_round_up(LUT_DIELECTRIC_DIM_IOR * LUT_DIELECTRIC_DIM_ROUGHNESS,                                kernel_average_dielectric  .block_dim_x), 1, 1);
@@ -850,6 +1028,7 @@ void Pathtracer::resize_init(unsigned frame_buffer_handle, int width, int height
 	kernel_accumulate    .set_grid_dim(screen_pitch / kernel_accumulate    .block_dim_x, Math::divide_round_up(height, kernel_accumulate    .block_dim_y), 1);
 
 	kernel_generate           .set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_generate           .block_dim_x), 1, 1);
+	kernel_generate_gu_sparse_pixel.set_grid_dim(1, 1, 1);
 	kernel_generate_vertex_counter.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_generate_vertex_counter.block_dim_x), 1, 1);
 	kernel_generate_quaternion_counter.set_grid_dim(1, 1, 1);
 	kernel_sort               .set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_sort               .block_dim_x), 1, 1);
@@ -1351,8 +1530,35 @@ void Pathtracer::begin_wide_bvh_measurement() {
 	}
 	invalidated_gpu_config = true;
 
+	// Gu's reported pipeline performs contraction after its sparse pre-render.
+	// Synchronize both streams so this interval contains the CPU conversion and
+	// the complete GPU upload, but no outstanding counter-render work.
+	CUDACALL(cuStreamSynchronize(nullptr));
+	CUDACALL(cuStreamSynchronize(memory_stream));
+	const auto contraction_start = std::chrono::steady_clock::now();
 	collapseBVH();
-	if (target_wide_bvh_type == BVHType::BVH4) {
+	CUDACALL(cuStreamSynchronize(memory_stream));
+	const auto contraction_end = std::chrono::steady_clock::now();
+	wide_bvh_contraction_time_ms = std::chrono::duration<double, std::milli>(
+		contraction_end - contraction_start).count();
+	if (cpu_config.enable_gu_hybrid_bvh2) {
+		IO::print("Gu physical hybrid: {} compact upper nodes ({} expanded, {} binary routing), {} threshold stops, max {} children.\n"_sv,
+			guHybridOutputNodeCount, guHybridExpandedNodeCount,
+			guHybridTwoChildNodeCount, guHybridStoppedNodeCount,
+			guHybridMaximumChildCount);
+	} else if (cpu_config.enable_gu_hybrid_bvh8) {
+		IO::print("Gu hybrid BVH8 structure: {} output nodes, {} two-child nodes, {} threshold-stopped nodes, {} expanded nodes, {} single-leaf roots, max {} children.\n"_sv,
+			guHybridOutputNodeCount, guHybridTwoChildNodeCount,
+			guHybridStoppedNodeCount, guHybridExpandedNodeCount,
+			guHybridSingleLeafRootCount, guHybridMaximumChildCount);
+	}
+	if (cpu_config.enable_gu_pipeline_timing) {
+		IO::print("Gu contraction/upload time: {} ms.\n"_sv, wide_bvh_contraction_time_ms);
+	}
+	if (cpu_config.enable_gu_hybrid_bvh2) {
+		kernel_trace = &kernel_trace_gu_hybrid;
+		kernel_trace_shadow = &kernel_trace_shadow_gu_hybrid;
+	} else if (target_wide_bvh_type == BVHType::BVH4) {
 		kernel_trace = &kernel_trace_bvh4;
 		kernel_trace_shadow = &kernel_trace_shadow_bvh4;
 	} else {
@@ -1459,6 +1665,80 @@ void Pathtracer::render_quaternion_counter_paths(int position_index, int batch_s
 	global_counter_only_mode.set_value(false);
 }
 
+void Pathtracer::render_gu_sparse_counter_paths(int counter_frame_index, int batch_size) {
+	const int tile_size = cpu_config.gu_sparse_tile_size;
+	const int tiles_x = Math::divide_round_up(screen_width, tile_size);
+	const int tiles_y = Math::divide_round_up(screen_height, tile_size);
+	const int total_tiles = tiles_x * tiles_y;
+	const bool configured_shadow_nee =
+		cpu_config.enable_vertex_counter_shadow_nee || cpu_config.separate_primary_shadow_counters;
+
+	global_counter_only_mode.set_value(true);
+	global_quaternion_counter_batched_mode.set_value(false);
+	// The paper protocol uses the camera ray only to locate a surface and counts
+	// the first continuation probes. The legacy sparse mode keeps its full-path
+	// plus NEE behavior for reproducibility.
+	global_vertex_counter_shadow_nee.set_value(!cpu_config.enable_gu_paper_sampling);
+
+	for (int sample = 0; sample < cpu_config.gu_sparse_samples_per_pixel; ++sample) {
+		const int path_sample_index =
+			counter_frame_index * cpu_config.gu_sparse_samples_per_pixel + sample + 1;
+		for (int tile_offset = 0; tile_offset < total_tiles; tile_offset += batch_size) {
+			const int ray_count = Math::min(batch_size, total_tiles - tile_offset);
+			pinned_buffer_sizes->reset(ray_count);
+			global_buffer_sizes.set_value(*pinned_buffer_sizes);
+
+			kernel_generate_gu_sparse_pixel.set_grid_dim(
+				Math::divide_round_up(ray_count, kernel_generate_gu_sparse_pixel.block_dim_x), 1, 1);
+			kernel_sort.set_grid_dim(Math::divide_round_up(ray_count, kernel_sort.block_dim_x), 1, 1);
+			kernel_material_diffuse.set_grid_dim(Math::divide_round_up(ray_count, kernel_material_diffuse.block_dim_x), 1, 1);
+			kernel_material_plastic.set_grid_dim(Math::divide_round_up(ray_count, kernel_material_plastic.block_dim_x), 1, 1);
+			kernel_material_pbr_metallic_roughness.set_grid_dim(
+				Math::divide_round_up(ray_count, kernel_material_pbr_metallic_roughness.block_dim_x), 1, 1);
+			kernel_material_dielectric.set_grid_dim(Math::divide_round_up(ray_count, kernel_material_dielectric.block_dim_x), 1, 1);
+			kernel_material_conductor.set_grid_dim(Math::divide_round_up(ray_count, kernel_material_conductor.block_dim_x), 1, 1);
+
+			kernel_generate_gu_sparse_pixel.execute(
+				path_sample_index, counter_frame_index, tile_offset, ray_count,
+				tiles_x, tile_size, cpu_config.gu_sparse_seed);
+			if (cpu_config.enable_gu_paper_sampling) {
+				// Primary camera intersections are not part of the diffuse-probe
+				// distribution. The default-stream writes are ordered with the trace
+				// launches that consume the flag.
+				CUDAMemory::memset_async(ptr_counter_mode, false, 1, nullptr);
+				kernel_trace->execute(0);
+				kernel_sort.execute(0, path_sample_index);
+				if (scene.has_diffuse) kernel_material_diffuse.execute(0, path_sample_index);
+				if (scene.has_plastic) kernel_material_plastic.execute(0, path_sample_index);
+				if (scene.has_pbr_metallic_roughness) kernel_material_pbr_metallic_roughness.execute(0, path_sample_index);
+				if (scene.has_dielectric) kernel_material_dielectric.execute(0, path_sample_index);
+				if (scene.has_conductor) kernel_material_conductor.execute(0, path_sample_index);
+
+				CUDAMemory::memset_async(ptr_counter_mode, true, 1, nullptr);
+				kernel_trace->execute(1);
+				continue;
+			}
+			for (int bounce = 0; bounce < gpu_config.num_bounces; ++bounce) {
+				kernel_trace->execute(bounce);
+				kernel_sort.execute(bounce, path_sample_index);
+				if (scene.has_diffuse) kernel_material_diffuse.execute(bounce, path_sample_index);
+				if (scene.has_plastic) kernel_material_plastic.execute(bounce, path_sample_index);
+				if (scene.has_pbr_metallic_roughness) kernel_material_pbr_metallic_roughness.execute(bounce, path_sample_index);
+				if (scene.has_dielectric) kernel_material_dielectric.execute(bounce, path_sample_index);
+				if (scene.has_conductor) kernel_material_conductor.execute(bounce, path_sample_index);
+				if (scene.has_lights && gpu_config.enable_next_event_estimation) {
+					kernel_trace_shadow->execute(bounce);
+				}
+			}
+		}
+	}
+
+	gu_sparse_primary_path_count += uint64_t(total_tiles) *
+		uint64_t(cpu_config.gu_sparse_samples_per_pixel);
+	global_vertex_counter_shadow_nee.set_value(configured_shadow_nee);
+	global_counter_only_mode.set_value(false);
+}
+
 void Pathtracer::render() {
 	event_pool.reset();
 
@@ -1488,6 +1768,87 @@ void Pathtracer::render() {
 	const int shadow_limited_batch_size = Math::max(1, (BATCH_SIZE * 3) / max_shadow_rays_per_path);
 	int batch_size = Math::min(Math::min(BATCH_SIZE, pixel_count), shadow_limited_batch_size);
 
+	if (experiment_state == ExperimentState::GU_SAMPLING_FRAME) {
+		// Each frame starts again from the unchanged source BVH2 and an empty set
+		// of Pass-test counters. Sampling, readback and counter maintenance are all
+		// part of the measured pre-render cost.
+		activate_source_bvh2();
+		kernel_trace = &kernel_trace_bvh2;
+		kernel_trace_shadow = &kernel_trace_shadow_bvh2;
+		counter_mode = true;
+		CUDAMemory::memset_async(ptr_counter_mode, true, 1, memory_stream);
+		CUDAMemory::memset_async(ptr_bvh_counter, 0, bvh_counter_count, memory_stream);
+		if (cpu_config.separate_primary_shadow_counters) {
+			CUDAMemory::memset_async(ptr_bvh_counter_shadow, 0, bvh_counter_count, memory_stream);
+		}
+		CUDAMemory::memset_async(ptr_triangle_counter, 0, triangle_counter_count, memory_stream);
+		CUDAMemory::memset_async(ptr_mesh_counter, 0, mesh_counter_count, memory_stream);
+		CUDACALL(cuStreamSynchronize(memory_stream));
+		CUDACALL(cuStreamSynchronize(nullptr));
+
+		const auto sample_start = std::chrono::steady_clock::now();
+		render_gu_sparse_counter_paths(static_cast<int>(measuringFrame), shadow_limited_batch_size);
+		CUDACALL(cuStreamSynchronize(nullptr));
+		bvh_counter_results.resize(bvh_counter_count);
+		if (cpu_config.separate_primary_shadow_counters) bvh_counter_shadow_results.resize(bvh_counter_count);
+		triangle_counter_results.resize(triangle_counter_count);
+		mesh_counter_results.resize(mesh_counter_count);
+		CUDAMemory::memcpy<uint64_t>(bvh_counter_results.data(), ptr_bvh_counter, bvh_counter_count);
+		if (cpu_config.separate_primary_shadow_counters) {
+			CUDAMemory::memcpy<uint64_t>(bvh_counter_shadow_results.data(), ptr_bvh_counter_shadow, bvh_counter_count);
+		}
+		CUDAMemory::memcpy<uint64_t>(triangle_counter_results.data(), ptr_triangle_counter, triangle_counter_count);
+		CUDAMemory::memcpy<uint64_t>(mesh_counter_results.data(), ptr_mesh_counter, mesh_counter_count);
+		const auto sample_end = std::chrono::steady_clock::now();
+		gu_runtime_current_sample_ms = std::chrono::duration<double, std::milli>(
+			sample_end - sample_start).count();
+
+		counter_mode = false;
+		CUDAMemory::memset_async(ptr_counter_mode, false, 1, memory_stream);
+		const auto contraction_start = std::chrono::steady_clock::now();
+		collapseBVH();
+		CUDACALL(cuStreamSynchronize(memory_stream));
+		const auto contraction_end = std::chrono::steady_clock::now();
+		gu_runtime_current_contraction_ms = std::chrono::duration<double, std::milli>(
+			contraction_end - contraction_start).count();
+		if (cpu_config.enable_gu_hybrid_bvh2 && measuringFrame == 0) {
+			IO::print("Gu physical hybrid: {} compact upper nodes ({} expanded, {} binary routing), {} threshold stops, max {} children.\n"_sv,
+				guHybridOutputNodeCount, guHybridExpandedNodeCount,
+				guHybridTwoChildNodeCount, guHybridStoppedNodeCount,
+				guHybridMaximumChildCount);
+		} else if (cpu_config.enable_gu_hybrid_bvh8 && measuringFrame == 0) {
+			IO::print("Gu hybrid BVH8 structure: {} output nodes, {} two-child nodes, {} threshold-stopped nodes, {} expanded nodes, {} single-leaf roots, max {} children.\n"_sv,
+				guHybridOutputNodeCount, guHybridTwoChildNodeCount,
+				guHybridStoppedNodeCount, guHybridExpandedNodeCount,
+				guHybridSingleLeafRootCount, guHybridMaximumChildCount);
+		}
+
+		if (cpu_config.enable_gu_hybrid_bvh2) {
+			kernel_trace = &kernel_trace_gu_hybrid;
+			kernel_trace_shadow = &kernel_trace_shadow_gu_hybrid;
+		} else {
+			kernel_trace = &kernel_trace_bvh8;
+			kernel_trace_shadow = &kernel_trace_shadow_bvh8;
+		}
+		gpu_config.num_bounces = cpu_config.measurement_bounces;
+		invalidated_gpu_config = true;
+		invalidated_light_sampling = true;
+		experiment_state = ExperimentState::GU_RENDERING_FRAME;
+
+		// Restore regular full-frame launch capacities for the next render call.
+		pinned_buffer_sizes->reset(batch_size);
+		global_buffer_sizes.set_value(*pinned_buffer_sizes);
+		kernel_generate_gu_sparse_pixel.set_grid_dim(1, 1, 1);
+		kernel_sort.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_sort.block_dim_x), 1, 1);
+		kernel_material_diffuse.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_material_diffuse.block_dim_x), 1, 1);
+		kernel_material_plastic.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_material_plastic.block_dim_x), 1, 1);
+		kernel_material_pbr_metallic_roughness.set_grid_dim(
+			Math::divide_round_up(BATCH_SIZE, kernel_material_pbr_metallic_roughness.block_dim_x), 1, 1);
+		kernel_material_dielectric.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_material_dielectric.block_dim_x), 1, 1);
+		kernel_material_conductor.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_material_conductor.block_dim_x), 1, 1);
+		return;
+	}
+
 	const bool quaternion_counter_pass =
 		experiment_state == ExperimentState::COLLECTING_COUNTERS &&
 		cpu_config.counter_quaternion_single_ray &&
@@ -1497,11 +1858,29 @@ void Pathtracer::render() {
 		experiment_state == ExperimentState::COLLECTING_COUNTERS &&
 		cpu_config.enable_vertex_counter_rays &&
 		vertex_counter_seed_count > 0;
-	if (quaternion_counter_pass || vertex_counter_pass) {
+	const bool gu_sparse_counter_pass =
+		experiment_state == ExperimentState::COLLECTING_COUNTERS &&
+		cpu_config.enable_gu_sparse_pixel_sampling;
+	if (quaternion_counter_pass || vertex_counter_pass || gu_sparse_counter_pass) {
 		// Couple synthetic counter sampling directly to the completed counter-frame
 		// count. Camera changes reset the normal renderer sample index.
 		const int counter_frame_sample_index = static_cast<int>(bvh_counter_dumped);
-		if (quaternion_counter_pass) {
+		if (gu_sparse_counter_pass) {
+			if (bvh_counter_dumped == 0) {
+				const int tiles_x = Math::divide_round_up(screen_width, cpu_config.gu_sparse_tile_size);
+				const int tiles_y = Math::divide_round_up(screen_height, cpu_config.gu_sparse_tile_size);
+				IO::print("Gu sparse pre-render: {}x{} tiles ({} pixels/frame), {} SPP, {} camera_keyframe positions.\n"_sv,
+					tiles_x, tiles_y, tiles_x * tiles_y, cpu_config.gu_sparse_samples_per_pixel,
+					cpu_config.counter_collection_frames);
+			}
+			CUDACALL(cuStreamSynchronize(nullptr));
+			const auto counter_start = std::chrono::steady_clock::now();
+			render_gu_sparse_counter_paths(counter_frame_sample_index, shadow_limited_batch_size);
+			CUDACALL(cuStreamSynchronize(nullptr));
+			const auto counter_end = std::chrono::steady_clock::now();
+			gu_sparse_counter_time_ms += std::chrono::duration<double, std::milli>(
+				counter_end - counter_start).count();
+		} else if (quaternion_counter_pass) {
 			const int quaternion_batch_size = Math::min(
 				shadow_limited_batch_size, int(quaternion_counter_direction_count));
 			render_quaternion_counter_paths(counter_frame_sample_index, quaternion_batch_size);
@@ -1519,6 +1898,7 @@ void Pathtracer::render() {
 				experiment_state = ExperimentState::FINISHED;
 				experiment_finished = true;
 			} else {
+				const auto readback_start = std::chrono::steady_clock::now();
 				bvh_counter_results.resize(bvh_counter_count);
 				if (cpu_config.separate_primary_shadow_counters) bvh_counter_shadow_results.resize(bvh_counter_count);
 				triangle_counter_results.resize(triangle_counter_count);
@@ -1529,6 +1909,11 @@ void Pathtracer::render() {
 				}
 				CUDAMemory::memcpy<uint64_t>(triangle_counter_results.data(), ptr_triangle_counter, triangle_counter_count);
 				CUDAMemory::memcpy<uint64_t>(mesh_counter_results.data(), ptr_mesh_counter, mesh_counter_count);
+				if (gu_sparse_counter_pass) {
+					const auto readback_end = std::chrono::steady_clock::now();
+					gu_sparse_counter_time_ms += std::chrono::duration<double, std::milli>(
+						readback_end - readback_start).count();
+				}
 				begin_wide_bvh_measurement();
 			}
 		} else {
@@ -1541,6 +1926,7 @@ void Pathtracer::render() {
 		global_buffer_sizes.set_value(*pinned_buffer_sizes);
 		kernel_generate_quaternion_counter.set_grid_dim(
 			Math::divide_round_up(BATCH_SIZE, kernel_generate_quaternion_counter.block_dim_x), 1, 1);
+		kernel_generate_gu_sparse_pixel.set_grid_dim(1, 1, 1);
 		kernel_sort.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_sort.block_dim_x), 1, 1);
 		kernel_material_diffuse.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_material_diffuse.block_dim_x), 1, 1);
 		kernel_material_plastic.set_grid_dim(Math::divide_round_up(BATCH_SIZE, kernel_material_plastic.block_dim_x), 1, 1);
@@ -1717,7 +2103,38 @@ void Pathtracer::render() {
 
 	event_pool.record(&event_desc_end);
 
-	if (experiment_state == ExperimentState::WARMING_UP_FPS) {
+	if (experiment_state == ExperimentState::GU_RENDERING_FRAME) {
+		ASSERT(event_pool.num_used >= 2);
+		CUDACALL(cuEventSynchronize(event_pool.pool[event_pool.num_used - 1].event));
+		const double render_time_ms = CUDAEvent::time_elapsed_between(
+			event_pool.pool[0], event_pool.pool[event_pool.num_used - 1]);
+		const bool measured_frame = measuringFrame >= cpu_config.fps_warmup_frames;
+		if (measured_frame) {
+			gu_runtime_sample_times_ms.push_back(gu_runtime_current_sample_ms);
+			gu_runtime_contraction_times_ms.push_back(gu_runtime_current_contraction_ms);
+			gu_runtime_render_times_ms.push_back(render_time_ms);
+		}
+		++measuringFrame;
+		const uint64_t total_pipeline_frames =
+			cpu_config.fps_warmup_frames + cpu_config.fps_measurement_frames;
+		if (measuringFrame >= total_pipeline_frames) {
+			write_gu_per_frame_pipeline_csv();
+			experiment_state = ExperimentState::FINISHED;
+			experiment_finished = true;
+		} else {
+			// Switch back to the preserved source BVH2. The following update/render
+			// pair advances the camera only after this frame's full render completed.
+			activate_source_bvh2();
+			kernel_trace = &kernel_trace_bvh2;
+			kernel_trace_shadow = &kernel_trace_shadow_bvh2;
+			counter_mode = true;
+			CUDAMemory::memset_async(ptr_counter_mode, true, 1, memory_stream);
+			gpu_config.num_bounces = cpu_config.counter_collection_bounces;
+			invalidated_gpu_config = true;
+			experiment_state = ExperimentState::GU_SAMPLING_FRAME;
+		}
+	}
+	else if (experiment_state == ExperimentState::WARMING_UP_FPS) {
 		if (++measuringFrame >= cpu_config.fps_warmup_frames) {
 			measuringFrame = 0;
 			total_frame_time_ms = 0.0;
@@ -1810,6 +2227,7 @@ void Pathtracer::render() {
 			// still exactly the measured render frames.
 			write_experiment_fps_csv();
 			write_experiment_fps_rotations_csv();
+			write_gu_pipeline_csv();
 			// The end event synchronized above covers every kernel included in the
 			// FPS timing interval. Stop before the post-frame clear below so Nsight
 			// contains no later CUDA work.

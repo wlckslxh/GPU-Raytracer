@@ -154,11 +154,13 @@ struct Pathtracer final : Integrator {
 	CUDAKernel kernel_average_conductor;
 
 	CUDAKernel kernel_generate;
+	CUDAKernel kernel_generate_gu_sparse_pixel;
 	CUDAKernel kernel_generate_vertex_counter;
 	CUDAKernel kernel_generate_quaternion_counter;
 	CUDAKernel kernel_trace_bvh2;
 	CUDAKernel kernel_trace_bvh4;
 	CUDAKernel kernel_trace_bvh8;
+	CUDAKernel kernel_trace_gu_hybrid;
 	CUDAKernel kernel_sort;
 	CUDAKernel kernel_material_diffuse;
 	CUDAKernel kernel_material_plastic;
@@ -168,6 +170,7 @@ struct Pathtracer final : Integrator {
 	CUDAKernel kernel_trace_shadow_bvh2;
 	CUDAKernel kernel_trace_shadow_bvh4;
 	CUDAKernel kernel_trace_shadow_bvh8;
+	CUDAKernel kernel_trace_shadow_gu_hybrid;
 
 	CUDAKernel * kernel_trace        = nullptr;
 	CUDAKernel * kernel_trace_shadow = nullptr;
@@ -303,6 +306,14 @@ struct Pathtracer final : Integrator {
 	bool fps_cuda_profiler_active = false;
 	std::vector<double> fps_rotation_times_ms;
 	std::vector<float> fps_rotation_values;
+	double gu_sparse_counter_time_ms = 0.0;
+	double wide_bvh_contraction_time_ms = 0.0;
+	uint64_t gu_sparse_primary_path_count = 0;
+	double gu_runtime_current_sample_ms = 0.0;
+	double gu_runtime_current_contraction_ms = 0.0;
+	std::vector<double> gu_runtime_sample_times_ms;
+	std::vector<double> gu_runtime_contraction_times_ms;
+	std::vector<double> gu_runtime_render_times_ms;
 
 	Pathtracer(unsigned frame_buffer_handle, int width, int height, Scene & scene) : Integrator(scene) {
 		cuda_init(frame_buffer_handle, width, height);
@@ -320,6 +331,7 @@ struct Pathtracer final : Integrator {
 	void init_quaternion_counter_directions();
 	void render_vertex_counter_paths(int sample_index, int batch_size);
 	void render_quaternion_counter_paths(int position_index, int batch_size);
+	void render_gu_sparse_counter_paths(int counter_frame_index, int batch_size);
 
 	void resize_init(unsigned frame_buffer_handle, int width, int height) override; // Part of resize that initializes new size
 	void resize_free()                                                    override; // Part of resize that cleans up old size
@@ -339,5 +351,7 @@ struct Pathtracer final : Integrator {
 	void begin_wide_bvh_measurement();
 	void write_experiment_fps_csv() const;
 	void write_experiment_fps_rotations_csv() const;
+	void write_gu_pipeline_csv() const;
+	void write_gu_per_frame_pipeline_csv() const;
 	void write_bounce_ray_counts_csv() const;
 };

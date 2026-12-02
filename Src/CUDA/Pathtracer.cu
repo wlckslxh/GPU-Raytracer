@@ -14,6 +14,7 @@
 #include "Raytracing/BVH2.h"
 #include "Raytracing/BVH4.h"
 #include "Raytracing/BVH8.h"
+#include "Raytracing/GuHybrid.h"
 
 #include "Sampling.h"
 #include "Camera.h"
@@ -164,6 +165,55 @@ extern "C" __global__ void kernel_generate(int sample_index, int pixel_offset, i
 	ray_buffer_trace->pixel_index_and_flags[index] = pixel_index;
 }
 
+__device__ inline unsigned gu_sparse_hash(unsigned value) {
+	value ^= value >> 16;
+	value *= 0x7feb352du;
+	value ^= value >> 15;
+	value *= 0x846ca68bu;
+	value ^= value >> 16;
+	return value;
+}
+
+// Gu et al. pre-render one representative pixel from each screen-space tile.
+// This kernel generates a compact queue containing exactly those pixels, so a
+// 16x16 setup traces about 0.39% of a full-resolution camera frame.  All SPP
+// samples for a selected tile reuse the same pixel, as in normal per-pixel
+// sampling; only the path RNG sample index changes between samples.
+extern "C" __global__ void kernel_generate_gu_sparse_pixel(
+	int path_sample_index,
+	int counter_frame_index,
+	int tile_offset,
+	int tile_count,
+	int tiles_x,
+	int tile_size,
+	unsigned seed
+) {
+	int index = blockIdx.x * blockDim.x + threadIdx.x;
+	if (index >= tile_count) return;
+
+	const int tile_index = tile_offset + index;
+	const int tile_x = tile_index % tiles_x;
+	const int tile_y = tile_index / tiles_x;
+	const int x_base = tile_x * tile_size;
+	const int y_base = tile_y * tile_size;
+	const int tile_width = min(tile_size, screen_width - x_base);
+	const int tile_height = min(tile_size, screen_height - y_base);
+
+	const unsigned key = unsigned(tile_index) ^
+		(unsigned(counter_frame_index) * 0x9e3779b9u) ^ seed;
+	const unsigned hash_x = gu_sparse_hash(key);
+	const unsigned hash_y = gu_sparse_hash(key ^ 0xa511e9b3u);
+	const int x = x_base + int(hash_x % unsigned(tile_width));
+	const int y = y_base + int(hash_y % unsigned(tile_height));
+	const int pixel_index = x + y * screen_pitch;
+
+	Ray ray = camera_generate_ray(pixel_index, path_sample_index, x, y, camera);
+	TraceBuffer * ray_buffer_trace = get_ray_buffer_trace(0);
+	ray_buffer_trace->traversal_data.ray_origin.set(index, ray.origin);
+	ray_buffer_trace->traversal_data.ray_direction.set(index, ray.direction);
+	ray_buffer_trace->pixel_index_and_flags[index] = pixel_index;
+}
+
 extern "C" __global__ void kernel_generate_quaternion_counter(
 	int path_index_base, int direction_base, int direction_offset, int ray_count) {
 	int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -233,6 +283,15 @@ extern "C" __global__ void kernel_trace_bvh8(int bounce) {
 	bvh8_trace(&get_ray_buffer_trace(bounce)->traversal_data, buffer_sizes.trace[bounce], &buffer_sizes.rays_retired[bounce]);
 }
 
+extern "C" __global__ void kernel_trace_gu_hybrid(int bounce) {
+	if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+		threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0 && bounce_ray_counts) {
+		atomicAdd(&bounce_ray_counts[bounce], static_cast<unsigned long long>(buffer_sizes.trace[bounce]));
+	}
+	gu_hybrid_trace(&get_ray_buffer_trace(bounce)->traversal_data,
+		buffer_sizes.trace[bounce], &buffer_sizes.rays_retired[bounce]);
+}
+
 extern "C" __global__ void kernel_trace_shadow_bvh2(int bounce) {
 	bvh2_trace_shadow(&ray_buffer_shadow.traversal_data, buffer_sizes.shadow[bounce], &buffer_sizes.rays_retired_shadow[bounce], [bounce](int ray_index) {
 		if (counter_only_mode) return;
@@ -278,6 +337,21 @@ extern "C" __global__ void kernel_trace_shadow_bvh8(int bounce) {
 		} else {
 			aov_framebuffer_add(AOVType::RADIANCE_INDIRECT, pixel_index, make_float4(illumination));
 		}
+	});
+}
+
+extern "C" __global__ void kernel_trace_shadow_gu_hybrid(int bounce) {
+	gu_hybrid_trace_shadow(&ray_buffer_shadow.traversal_data,
+		buffer_sizes.shadow[bounce], &buffer_sizes.rays_retired_shadow[bounce], [bounce](int ray_index) {
+		if (counter_only_mode) return;
+		float4 illumination_and_pixel_index = ray_buffer_shadow.illumination_and_pixel_index[ray_index];
+		float3 illumination = make_float3(illumination_and_pixel_index);
+		int pixel_index = __float_as_int(illumination_and_pixel_index.w);
+		aov_framebuffer_add(AOVType::RADIANCE, pixel_index, make_float4(illumination));
+		if (bounce == 0)
+			aov_framebuffer_set(AOVType::RADIANCE_DIRECT, pixel_index, make_float4(illumination));
+		else
+			aov_framebuffer_add(AOVType::RADIANCE_INDIRECT, pixel_index, make_float4(illumination));
 	});
 }
 

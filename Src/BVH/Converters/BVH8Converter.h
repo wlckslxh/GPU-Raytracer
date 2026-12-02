@@ -17,6 +17,13 @@ struct BVH8Converter final : BVHConverter {
 	// before threshold t. This remains distinct from counterCollapse.
 	bool guRDTC = false;
 	uint64_t guRDTCThreshold = 32ull;
+	bool guHybridBVH8 = false;
+	uint64_t hybridOutputNodeCount = 0;
+	uint64_t hybridTwoChildNodeCount = 0;
+	uint64_t hybridStoppedNodeCount = 0;
+	uint64_t hybridExpandedNodeCount = 0;
+	uint64_t hybridSingleLeafRootCount = 0;
+	int hybridMaximumChildCount = 0;
 	double rootSurfaceArea = 0.0;
 	double inverseRootCounter = 0.0;
 	//jichan add end
@@ -48,15 +55,17 @@ private:
 
 	Array<Decision> decisions;
 	Array<int> nodeDepths;
+	Array<int> nodeParents;
 	float counter_visit_cost(int node_index) const;
 	float combine_counter_cost(int node_index, float surface_cost, bool use_counter) const;
 	bool counter_enabled_at_depth(int depth) const;
-	void calculate_depths(int node_index, const Array<BVHNode2> & nodes, int depth);
+	void calculate_depths(int node_index, const Array<BVHNode2> & nodes, int depth, int parent = INVALID);
 
 	int calculate_cost(int node_index, const Array<BVHNode2> & nodes, int depth);
 
 	void get_children  (int node_index, const Array<BVHNode2> & nodes, int children[8], int & child_count, int i);
 	void get_children_greedy(int node_index, const Array<BVHNode2> & nodes, int children[8], int & child_count);
+	void get_children_gu_hybrid(int node_index, const Array<BVHNode2> & nodes, int children[8], int & child_count);
 	void order_children(int node_index, const Array<BVHNode2> & nodes, int children[8], int   child_count);
 
 	int count_primitives(int node_index, const Array<BVHNode2> & nodes, const Array<int> & indices_sbvh);

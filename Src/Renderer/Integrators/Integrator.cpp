@@ -1,6 +1,8 @@
 #include "Integrator.h"
 
 #include <cmath>
+#include <cstring>
+#include <functional>
 #include <limits>
 
 #include <GL/glew.h>
@@ -556,12 +558,11 @@ void Integrator::free_geometry() {
 	CUDAMemory::free(ptr_mesh_transforms_inv);
 	CUDAMemory::free(ptr_mesh_transforms_prev);
 
-	switch (cpu_config.bvh_type) {
-		case BVHType::BVH:
-		case BVHType::SBVH: CUDAMemory::free(ptr_bvh_nodes_2); break;
-		case BVHType::BVH4: CUDAMemory::free(ptr_bvh_nodes_4); break;
-		case BVHType::BVH8: CUDAMemory::free(ptr_bvh_nodes_8); break;
-	}
+	if (ptr_bvh_nodes_2.ptr) CUDAMemory::free(ptr_bvh_nodes_2);
+	if (ptr_bvh_nodes_4.ptr) CUDAMemory::free(ptr_bvh_nodes_4);
+	if (ptr_bvh_nodes_8.ptr) CUDAMemory::free(ptr_bvh_nodes_8);
+	if (ptr_gu_hybrid_nodes.ptr) CUDAMemory::free(ptr_gu_hybrid_nodes);
+	if (ptr_gu_hybrid_mesh_root_refs.ptr) CUDAMemory::free(ptr_gu_hybrid_mesh_root_refs);
 	CUDAMemory::free(ptr_bvh_counter); //jichan add
 	if (ptr_bvh_counter_shadow.ptr) CUDAMemory::free(ptr_bvh_counter_shadow);
 	CUDAMemory::free(ptr_triangle_counter);
@@ -570,6 +571,8 @@ void Integrator::free_geometry() {
 	CUDAMemory::free(ptr_closest_hit_path_counter_mode);
 	CUDAMemory::free(ptr_triangles);
 	CUDAMemory::free(ptr_triangle_material_ids);
+	if (ptr_triangles_wide.ptr) CUDAMemory::free(ptr_triangles_wide);
+	if (ptr_triangle_material_ids_wide.ptr) CUDAMemory::free(ptr_triangle_material_ids_wide);
 }
 
 void Integrator::free_sky() {
@@ -731,6 +734,17 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 	switch (experiment_state) {
 		case ExperimentState::PREPARING_WIDE_BVH:
 			break;
+		case ExperimentState::GU_SAMPLING_FRAME:
+		case ExperimentState::GU_RENDERING_FRAME: {
+			// Sampling and full rendering must observe exactly the same camera.
+			// Warmup pipelines use the first path position; measured pipelines walk
+			// the established camera_keyframes path once.
+			const uint64_t frame_index = measuringFrame < cpu_config.fps_warmup_frames
+				? 0ull : measuringFrame - cpu_config.fps_warmup_frames;
+			invalidated_camera |= scene.set_camera_keyframe_sample(
+				frame_index, cpu_config.fps_measurement_frames);
+			break;
+		}
 		case ExperimentState::COLLECTING_COUNTERS:
 			// Camera counter rays use a dedicated interpolated view path when the manifest
 			// provides them, and otherwise fall back to the validation path. Vertex
@@ -912,7 +926,206 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 
 }
 
+void Integrator::build_gu_hybrid_bvh2() {
+	ASSERT(cpu_config.enable_gu_hybrid_bvh2);
+	ASSERT(!cpu_config.separate_primary_shadow_counters);
+	ASSERT(bvh_counter_results.size() == bvh_counter_count);
+
+	gu_hybrid_nodes.clear();
+	gu_hybrid_mesh_root_refs.resize(scene.meshes.size());
+	guHybridOutputNodeCount = 0;
+	guHybridTwoChildNodeCount = 0;
+	guHybridStoppedNodeCount = 0;
+	guHybridExpandedNodeCount = 0;
+	guHybridVisitedNodeCount = 0;
+	guHybridMaximumChildCount = 0;
+
+	auto build_tree = [&](const BVH2 & bvh, size_t global_offset, const Array<uint64_t> & counter) {
+		Array<int> parents(bvh.nodes.size());
+		for (size_t i = 0; i < parents.size(); ++i) parents[i] = INVALID;
+		for (size_t i = 0; i < bvh.nodes.size(); ++i) {
+			const BVHNode2 & node = bvh.nodes[i];
+			if (node.is_leaf()) continue;
+			parents[node.left] = int(i);
+			parents[node.left + 1] = int(i);
+		}
+
+		std::function<uint32_t(int)> build_node = [&](int node_index) -> uint32_t {
+			ASSERT(node_index >= 0 && size_t(node_index) < bvh.nodes.size());
+			const BVHNode2 & source = bvh.nodes[node_index];
+			const uint32_t source_reference = uint32_t(global_offset + size_t(node_index));
+			ASSERT((source_reference & ~GU_HYBRID_REF_INDEX_MASK) == 0);
+
+			if (source.is_leaf()) return source_reference;
+			if (counter[node_index] < guRDTCThreshold) {
+				++guHybridStoppedNodeCount;
+				return source_reference;
+			}
+
+			++guHybridVisitedNodeCount;
+			int candidates[GU_HYBRID_MAX_CHILDREN] = { };
+			int candidate_count = 2;
+			candidates[0] = source.left;
+			candidates[1] = source.left + 1;
+
+			// General top-down RDTC uses the paper's simplified beneficial-test
+			// threshold alpha > 0.6. Cap the physical node at eight branches so its
+			// AABBs use the renderer's native packed BVH8 intersection routine.
+			while (candidate_count < GU_HYBRID_MAX_CHILDREN) {
+				int selected_slot = INVALID;
+				double selected_alpha = 0.6;
+				for (int slot = 0; slot < candidate_count; ++slot) {
+					const int candidate = candidates[slot];
+					if (bvh.nodes[candidate].is_leaf()) continue;
+					const int parent = parents[candidate];
+					if (parent == INVALID || counter[parent] == 0) continue;
+					const double alpha = double(counter[candidate]) / double(counter[parent]);
+					if (alpha > selected_alpha) {
+						selected_alpha = alpha;
+						selected_slot = slot;
+					}
+				}
+				if (selected_slot == INVALID) break;
+				const int left = bvh.nodes[candidates[selected_slot]].left;
+				candidates[selected_slot] = left;
+				candidates[candidate_count++] = left + 1;
+			}
+
+			const uint32_t hybrid_index = uint32_t(gu_hybrid_nodes.size());
+			ASSERT((hybrid_index & ~GU_HYBRID_REF_INDEX_MASK) == 0);
+			gu_hybrid_nodes.emplace_back();
+
+			// Assign children to octant slots just like BVH8Converter::order_children.
+			// This lets the existing bit-mask intersection return a direction-aware
+			// traversal order without sorting hit distances per ray.
+			const Vector3 center = source.aabb.get_center();
+			float slot_cost[GU_HYBRID_MAX_CHILDREN][GU_HYBRID_MAX_CHILDREN] = { };
+			for (int child = 0; child < candidate_count; ++child) {
+				for (int slot = 0; slot < GU_HYBRID_MAX_CHILDREN; ++slot) {
+					const Vector3 direction(
+						(slot & 0b100) ? -1.0f : +1.0f,
+						(slot & 0b010) ? -1.0f : +1.0f,
+						(slot & 0b001) ? -1.0f : +1.0f);
+					slot_cost[child][slot] = Vector3::dot(
+						bvh.nodes[candidates[child]].aabb.get_center() - center, direction);
+				}
+			}
+			int assignment[GU_HYBRID_MAX_CHILDREN] = {
+				INVALID, INVALID, INVALID, INVALID, INVALID, INVALID, INVALID, INVALID };
+			bool slot_filled[GU_HYBRID_MAX_CHILDREN] = { };
+			for (int assigned = 0; assigned < candidate_count; ++assigned) {
+				float minimum_cost = std::numeric_limits<float>::infinity();
+				int selected_child = INVALID;
+				int selected_slot = INVALID;
+				for (int child = 0; child < candidate_count; ++child) {
+					if (assignment[child] != INVALID) continue;
+					for (int slot = 0; slot < GU_HYBRID_MAX_CHILDREN; ++slot) {
+						if (!slot_filled[slot] && slot_cost[child][slot] < minimum_cost) {
+							minimum_cost = slot_cost[child][slot];
+							selected_child = child;
+							selected_slot = slot;
+						}
+					}
+				}
+				ASSERT(selected_child != INVALID && selected_slot != INVALID);
+				assignment[selected_child] = selected_slot;
+				slot_filled[selected_slot] = true;
+			}
+
+			BVHNode8 packed = { };
+			packed.p = source.aabb.min;
+			constexpr float quantization_denominator = 1.0f / 255.0f;
+			const Vector3 extent = source.aabb.max - source.aabb.min;
+			const Vector3 exponent(
+				exp2f(ceilf(log2f(extent.x * quantization_denominator))),
+				exp2f(ceilf(log2f(extent.y * quantization_denominator))),
+				exp2f(ceilf(log2f(extent.z * quantization_denominator))));
+			const Vector3 inverse_exponent(
+				1.0f / exponent.x, 1.0f / exponent.y, 1.0f / exponent.z);
+			packed.e[0] = byte(Util::bit_cast<unsigned>(exponent.x) >> 23);
+			packed.e[1] = byte(Util::bit_cast<unsigned>(exponent.y) >> 23);
+			packed.e[2] = byte(Util::bit_cast<unsigned>(exponent.z) >> 23);
+
+			GuHybridNode output = { };
+			for (int child = 0; child < candidate_count; ++child) {
+				const int slot = assignment[child];
+				const AABB & child_aabb = bvh.nodes[candidates[child]].aabb;
+				packed.quantized_min_x[slot] = byte(floorf((child_aabb.min.x - packed.p.x) * inverse_exponent.x));
+				packed.quantized_min_y[slot] = byte(floorf((child_aabb.min.y - packed.p.y) * inverse_exponent.y));
+				packed.quantized_min_z[slot] = byte(floorf((child_aabb.min.z - packed.p.z) * inverse_exponent.z));
+				packed.quantized_max_x[slot] = byte(ceilf((child_aabb.max.x - packed.p.x) * inverse_exponent.x));
+				packed.quantized_max_y[slot] = byte(ceilf((child_aabb.max.y - packed.p.y) * inverse_exponent.y));
+				packed.quantized_max_z[slot] = byte(ceilf((child_aabb.max.z - packed.p.z) * inverse_exponent.z));
+				// All compact-node slots are references. The explicit reference table
+				// decides whether the target is another packed node or source BVH2.
+				packed.meta[slot] = byte((slot + 24) | 0b00100000);
+				packed.imask |= byte(1 << slot);
+				output.children[slot] = build_node(candidates[child]);
+			}
+			static_assert(sizeof(output.packed_node) == sizeof(BVHNode8),
+				"Hybrid packed-node storage must match BVH8");
+			std::memcpy(output.packed_node, &packed, sizeof(packed));
+			gu_hybrid_nodes[hybrid_index] = output;
+
+			++guHybridOutputNodeCount;
+			if (candidate_count == 2) ++guHybridTwoChildNodeCount;
+			else ++guHybridExpandedNodeCount;
+			guHybridMaximumChildCount = Math::max(guHybridMaximumChildCount, candidate_count);
+			return GU_HYBRID_REF_BIT | hybrid_index;
+		};
+
+		return build_node(0);
+	};
+
+	const BVH2 & current_tlas = *static_cast<const BVH2 *>(tlas.get());
+	Array<uint64_t> tlas_counter(current_tlas.nodes.size());
+	for (size_t i = 0; i < tlas_counter.size(); ++i) tlas_counter[i] = bvh_counter_results[i];
+	gu_hybrid_tlas_root_ref = build_tree(current_tlas, 0, tlas_counter);
+
+	Array<uint32_t> mesh_data_root_refs(scene.asset_manager.mesh_datas.size());
+	for (size_t mesh_data_index = 0; mesh_data_index < scene.asset_manager.mesh_datas.size(); ++mesh_data_index) {
+		const BVH2 & bvh = *static_cast<const BVH2 *>(scene.asset_manager.mesh_datas[mesh_data_index].bvh.get());
+		const size_t base = mesh_data_bvh_offsets[mesh_data_index];
+		Array<uint64_t> local_counter(bvh.nodes.size());
+		for (size_t i = 0; i < local_counter.size(); ++i) local_counter[i] = bvh_counter_results[base + i];
+		mesh_data_root_refs[mesh_data_index] = build_tree(bvh, base, local_counter);
+	}
+	for (size_t mesh_index = 0; mesh_index < scene.meshes.size(); ++mesh_index) {
+		const Mesh & mesh = scene.meshes[tlas->indices[mesh_index]];
+		gu_hybrid_mesh_root_refs[mesh_index] = mesh_data_root_refs[mesh.mesh_data_handle.handle];
+	}
+
+	const size_t required_nodes = Math::max(size_t(1), gu_hybrid_nodes.size());
+	if (required_nodes > gu_hybrid_node_capacity) {
+		if (ptr_gu_hybrid_nodes.ptr) CUDAMemory::free(ptr_gu_hybrid_nodes);
+		gu_hybrid_node_capacity = 1;
+		while (gu_hybrid_node_capacity < required_nodes) gu_hybrid_node_capacity *= 2;
+		ptr_gu_hybrid_nodes = CUDAMemory::malloc<GuHybridNode>(gu_hybrid_node_capacity);
+	}
+	if (gu_hybrid_nodes.size() > 0) {
+		CUDAMemory::memcpy_async(ptr_gu_hybrid_nodes, gu_hybrid_nodes.data(), gu_hybrid_nodes.size(), memory_stream);
+	}
+	if (!ptr_gu_hybrid_mesh_root_refs.ptr) {
+		ptr_gu_hybrid_mesh_root_refs = CUDAMemory::malloc<uint32_t>(scene.meshes.size());
+	}
+	CUDAMemory::memcpy_async(ptr_gu_hybrid_mesh_root_refs,
+		gu_hybrid_mesh_root_refs.data(), gu_hybrid_mesh_root_refs.size(), memory_stream);
+	cuda_module.get_global("gu_hybrid_nodes").set_value(ptr_gu_hybrid_nodes);
+	cuda_module.get_global("gu_hybrid_mesh_root_refs").set_value(ptr_gu_hybrid_mesh_root_refs);
+	cuda_module.get_global("gu_hybrid_tlas_root_ref").set_value(gu_hybrid_tlas_root_ref);
+
+	// Hybrid traversal uses the original BVH2 node and triangle arrays.
+	activate_source_bvh2();
+}
+
 void Integrator::collapseBVH() {
+	guHybridOutputNodeCount = 0;
+	guHybridTwoChildNodeCount = 0;
+	guHybridStoppedNodeCount = 0;
+	guHybridExpandedNodeCount = 0;
+	guHybridVisitedNodeCount = 0;
+	guHybridSingleLeafRootCount = 0;
+	guHybridMaximumChildCount = 0;
 	//bv2 -> bvh8
 	ASSERT(!cpu_config.separate_primary_shadow_counters ||
 		bvh_counter_results.size() == bvh_counter_shadow_results.size());
@@ -932,6 +1145,10 @@ void Integrator::collapseBVH() {
 			IO::print("Unified pixel TLAS root: {}.\n"_sv, bvh_counter_results[0]);
 		}
 	}
+	if (cpu_config.enable_gu_hybrid_bvh2) {
+		build_gu_hybrid_bvh2();
+		return;
+	}
 
 	// Encode a normalized primary/shadow mixture back into a high-precision
 	// integer counter distribution. Each TLAS/BLAS must use its own roots:
@@ -943,6 +1160,10 @@ void Integrator::collapseBVH() {
 	auto make_local_counter = [&](size_t base, size_t count) {
 		Array<uint64_t> local_counter(count);
 		if (!(counterCollapse || guRDTC)) return local_counter;
+		// CBTC-SA is the t=infinity / no-pre-render baseline of Gu's method.
+		// Supplying an all-zero counter makes every candidate take the normalized
+		// surface-area fallback while reusing the exact same contraction code.
+		if (guRDTC && bvh_counter_results.size() == 0) return local_counter;
 
 		ASSERT(base + count <= bvh_counter_results.size());
 		if (!cpu_config.separate_primary_shadow_counters) {
@@ -1106,8 +1327,9 @@ void Integrator::collapseBVH() {
 	}
 
 	size_t mesh_data_count = scene.asset_manager.mesh_datas.size();
+	Array<OwnPtr<BVH8>> converted_bvhs(mesh_data_count);
 	for (size_t i = 0; i < mesh_data_count; i++) {
-		BVH2& oldBvh = *static_cast<BVH2*>(scene.asset_manager.mesh_datas[i].bvh.get());
+		const BVH2& oldBvh = *static_cast<const BVH2*>(scene.asset_manager.mesh_datas[i].bvh.get());
 		const size_t base = mesh_data_bvh_offsets[i];
 		Array<uint64_t> local_counter = make_local_counter(base, oldBvh.nodes.size());
 		OwnPtr<BVH8> newBvh = make_owned<BVH8>();
@@ -1120,6 +1342,7 @@ void Integrator::collapseBVH() {
 		converter.legacyCounterPrimitiveCost = cpu_config.legacy_counter_primitive_cost;
 		converter.guRDTC = guRDTC;
 		converter.guRDTCThreshold = guRDTCThreshold;
+		converter.guHybridBVH8 = cpu_config.enable_gu_hybrid_bvh8;
 		converter.counter = std::move(local_counter);
 		if (guRDTC)
 			converter.convert_gu_rdtc();
@@ -1127,15 +1350,24 @@ void Integrator::collapseBVH() {
 			converter.convert_greedy();
 		else
 			converter.convert();
+		if (cpu_config.enable_gu_hybrid_bvh8) {
+			guHybridOutputNodeCount += converter.hybridOutputNodeCount;
+			guHybridTwoChildNodeCount += converter.hybridTwoChildNodeCount;
+			guHybridStoppedNodeCount += converter.hybridStoppedNodeCount;
+			guHybridExpandedNodeCount += converter.hybridExpandedNodeCount;
+			guHybridSingleLeafRootCount += converter.hybridSingleLeafRootCount;
+			guHybridMaximumChildCount = Math::max(
+				guHybridMaximumChildCount, converter.hybridMaximumChildCount);
+		}
 
-		scene.asset_manager.mesh_datas[i].bvh = std::move(newBvh);
+		converted_bvhs[i] = std::move(newBvh);
 	}
 
 	const BVH2& oldTlas = *static_cast<BVH2*>(tlas.get());
 	Array<uint64_t> local_counter = make_local_counter(0, oldTlas.nodes.size());
-	OwnPtr<BVH8> newTlas = make_owned<BVH8>();
+	OwnPtr<BVH8> converted_tlas = make_owned<BVH8>();
 	
-	BVH8Converter converter(*newTlas.get(), oldTlas);
+	BVH8Converter converter(*converted_tlas.get(), oldTlas);
 	converter.counterCollapse = counterCollapse;
 	converter.counterCostLambda = cpu_config.counter_cost_lambda;
 	converter.counterCostMode = cpu_config.counter_cost_mode;
@@ -1143,6 +1375,7 @@ void Integrator::collapseBVH() {
 	converter.legacyCounterPrimitiveCost = cpu_config.legacy_counter_primitive_cost;
 	converter.guRDTC = guRDTC;
 	converter.guRDTCThreshold = guRDTCThreshold;
+	converter.guHybridBVH8 = cpu_config.enable_gu_hybrid_bvh8;
 	converter.counter = std::move(local_counter);
 	if (guRDTC)
 		converter.convert_gu_rdtc();
@@ -1150,12 +1383,19 @@ void Integrator::collapseBVH() {
 		converter.convert_greedy();
 	else
 		converter.convert();
-	tlas = std::move(newTlas);
+	if (cpu_config.enable_gu_hybrid_bvh8) {
+		guHybridOutputNodeCount += converter.hybridOutputNodeCount;
+		guHybridTwoChildNodeCount += converter.hybridTwoChildNodeCount;
+		guHybridStoppedNodeCount += converter.hybridStoppedNodeCount;
+		guHybridExpandedNodeCount += converter.hybridExpandedNodeCount;
+		guHybridSingleLeafRootCount += converter.hybridSingleLeafRootCount;
+		guHybridMaximumChildCount = Math::max(
+			guHybridMaximumChildCount, converter.hybridMaximumChildCount);
+	}
 	
 	//aggregated bvh8 upload
-	mesh_data_bvh_offsets.resize(mesh_data_count);
-	mesh_data_triangle_offsets.resize(mesh_data_count);
-
+	Array<int> wide_bvh_offsets(mesh_data_count);
+	Array<int> wide_triangle_offsets(mesh_data_count);
 	Array<int> mesh_data_index_offsets(mesh_data_count);
 
 	size_t aggregated_bvh_node_count = 2 * scene.meshes.size(); // Reserve 2 times Mesh count for TLAS
@@ -1163,13 +1403,13 @@ void Integrator::collapseBVH() {
 	size_t aggregated_index_count = 0;
 
 	for (size_t i = 0; i < mesh_data_count; i++) {
-		mesh_data_bvh_offsets[i] = aggregated_bvh_node_count;
-		mesh_data_triangle_offsets[i] = aggregated_triangle_count;
+		wide_bvh_offsets[i] = aggregated_bvh_node_count;
+		wide_triangle_offsets[i] = aggregated_triangle_count;
 		mesh_data_index_offsets[i] = aggregated_index_count; //bvh starting positions
 
-		aggregated_bvh_node_count += scene.asset_manager.mesh_datas[i].bvh->node_count();
+		aggregated_bvh_node_count += converted_bvhs[i]->node_count();
 		aggregated_triangle_count += scene.asset_manager.mesh_datas[i].triangles.size();
-		aggregated_index_count += scene.asset_manager.mesh_datas[i].bvh->indices.size();;
+		aggregated_index_count += converted_bvhs[i]->indices.size();
 	}
 
 	Array<CUDATriangle> aggregated_triangles(aggregated_index_count);
@@ -1178,9 +1418,10 @@ void Integrator::collapseBVH() {
 
 	for (int m = 0; m < mesh_data_count; m++) {
 		const MeshData& mesh_data = scene.asset_manager.mesh_datas[m];
+		const BVH8& converted_bvh = *converted_bvhs[m].get();
 
-		for (size_t i = 0; i < mesh_data.bvh->indices.size(); i++) {
-			int index = mesh_data.bvh->indices[i];
+		for (size_t i = 0; i < converted_bvh.indices.size(); i++) {
+			int index = converted_bvh.indices[i];
 			const Triangle& triangle = mesh_data.triangles[index];
 			aggregated_triangle_material_ids[mesh_data_index_offsets[m] + i] =
 				mesh_data.material_ids.size() == mesh_data.triangles.size()
@@ -1199,13 +1440,18 @@ void Integrator::collapseBVH() {
 			aggregated_triangles[mesh_data_index_offsets[m] + i].tex_coord_edge_1 = triangle.tex_coord_1 - triangle.tex_coord_0;
 			aggregated_triangles[mesh_data_index_offsets[m] + i].tex_coord_edge_2 = triangle.tex_coord_2 - triangle.tex_coord_0;
 
-			reverse_indices[mesh_data_triangle_offsets[m] + index] = mesh_data_index_offsets[m] + i;
+			reverse_indices[wide_triangle_offsets[m] + index] = mesh_data_index_offsets[m] + i;
 		}
 	}
 
-	// 기존 triangle GPU allocation 재사용
-	CUDAMemory::memcpy_async(ptr_triangles, aggregated_triangles.data(), aggregated_triangles.size(), memory_stream);
-	CUDAMemory::memcpy_async(ptr_triangle_material_ids, aggregated_triangle_material_ids.data(), aggregated_triangle_material_ids.size(), memory_stream);
+	// Keep the source-BVH2 triangle buffers resident.  The per-frame Gu
+	// pipeline switches between these separate wide buffers and the originals.
+	if (ptr_triangles_wide.ptr) CUDAMemory::free(ptr_triangles_wide);
+	if (ptr_triangle_material_ids_wide.ptr) CUDAMemory::free(ptr_triangle_material_ids_wide);
+	ptr_triangles_wide = CUDAMemory::malloc(aggregated_triangles);
+	ptr_triangle_material_ids_wide = CUDAMemory::malloc(aggregated_triangle_material_ids);
+	cuda_module.get_global("triangles").set_value(ptr_triangles_wide);
+	cuda_module.get_global("triangle_material_ids").set_value(ptr_triangle_material_ids_wide);
 
 	Array<BVHNode8> aggregated_bvh_nodes(aggregated_bvh_node_count);
 
@@ -1214,7 +1460,7 @@ void Integrator::collapseBVH() {
 	// before appending the offset-adjusted BLAS nodes below.  TLAS node-local
 	// child/primitive bases intentionally remain unchanged: its leaf primitive
 	// indices address tlas->indices, not the aggregated BLAS-node array.
-	const BVH8 & rebuilt_tlas = static_cast<const BVH8 &>(*tlas.get());
+	const BVH8 & rebuilt_tlas = *converted_tlas.get();
 	ASSERT(rebuilt_tlas.nodes.size() <= 2 * scene.meshes.size());
 	for (size_t n = 0; n < rebuilt_tlas.nodes.size(); n++) {
 		aggregated_bvh_nodes[n] = rebuilt_tlas.nodes[n];
@@ -1223,11 +1469,10 @@ void Integrator::collapseBVH() {
 	// Each individual BVH needs to put its Nodes in a shared aggregated array of BVH Nodes before being upload to the GPU
 	// The procedure to do this is different for each BVH type
 	for (int m = 0; m < mesh_data_count; m++) {
-		const MeshData& mesh_data = scene.asset_manager.mesh_datas[m];
-		const BVH8* bvh = static_cast<const BVH8*>(mesh_data.bvh.get());
+		const BVH8* bvh = converted_bvhs[m].get();
 
 		int index_offset = mesh_data_index_offsets[m];
-		int bvh_offset = mesh_data_bvh_offsets[m];
+		int bvh_offset = wide_bvh_offsets[m];
 
 		BVHNode8* dst = aggregated_bvh_nodes.data() + bvh_offset;
 
@@ -1243,7 +1488,7 @@ void Integrator::collapseBVH() {
 	for (int i = 0; i < scene.meshes.size(); i++) {
 		const Mesh& mesh = scene.meshes[tlas->indices[i]];
 
-		pinned_mesh_bvh_root_indices[i] = mesh_data_bvh_offsets[mesh.mesh_data_handle.handle] | (mesh.has_identity_transform() << 31);
+		pinned_mesh_bvh_root_indices[i] = wide_bvh_offsets[mesh.mesh_data_handle.handle] | (mesh.has_identity_transform() << 31);
 
 		ASSERT(mesh.material_handle.handle != INVALID);
 		pinned_mesh_material_ids[i] = mesh.material_handle.handle;
@@ -1260,13 +1505,27 @@ void Integrator::collapseBVH() {
 	CUDAMemory::memcpy_async(ptr_mesh_transforms_prev, pinned_mesh_transforms_prev, scene.meshes.size(), memory_stream);
 	// material / transform / inverse / previous도 동일
 
-	CUDAMemory::free(ptr_bvh_nodes_2);
+	if (ptr_bvh_nodes_8.ptr) CUDAMemory::free(ptr_bvh_nodes_8);
 	ptr_bvh_nodes_8 = CUDAMemory::malloc<BVHNode8>(aggregated_bvh_nodes);
 	cuda_module.get_global("bvh8_nodes").set_value(ptr_bvh_nodes_8);
-
-	tlas_converter = make_owned<BVH8Converter>(static_cast<BVH8&>(*tlas.get()), tlas_raw);
-
-
-	cpu_config.bvh_type = BVHType::BVH8;
 	//이후 trace 커널을 bvh8로 수정(이건 pathtracerer에서 필요)
+}
+
+void Integrator::activate_source_bvh2() {
+	ASSERT(ptr_bvh_nodes_2.ptr);
+	ASSERT(ptr_triangles.ptr);
+	cuda_module.get_global("bvh2_nodes").set_value(ptr_bvh_nodes_2);
+	cuda_module.get_global("triangles").set_value(ptr_triangles);
+	cuda_module.get_global("triangle_material_ids").set_value(ptr_triangle_material_ids);
+
+	// collapseBVH uploads roots in the temporary BVH8 aggregate. Restore the
+	// original aggregated BVH2 roots before tracing the next frame's samples.
+	for (int i = 0; i < scene.meshes.size(); ++i) {
+		const Mesh & mesh = scene.meshes[tlas->indices[i]];
+		pinned_mesh_bvh_root_indices[i] =
+			mesh_data_bvh_offsets[mesh.mesh_data_handle.handle] |
+			(mesh.has_identity_transform() << 31);
+	}
+	CUDAMemory::memcpy_async(ptr_mesh_bvh_root_indices,
+		pinned_mesh_bvh_root_indices, scene.meshes.size(), memory_stream);
 }

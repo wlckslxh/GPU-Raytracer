@@ -69,12 +69,13 @@ bool BVH8Converter::counter_enabled_at_depth(int depth) const {
 	return counterCollapse && (counterCollapseMaxDepth < 0 || depth < counterCollapseMaxDepth);
 }
 
-void BVH8Converter::calculate_depths(int node_index, const Array<BVHNode2> & nodes, int depth) {
+void BVH8Converter::calculate_depths(int node_index, const Array<BVHNode2> & nodes, int depth, int parent) {
 	nodeDepths[node_index] = depth;
+	nodeParents[node_index] = parent;
 	const BVHNode2 & node = nodes[node_index];
 	if (node.is_leaf()) return;
-	calculate_depths(node.left, nodes, depth + 1);
-	calculate_depths(node.left + 1, nodes, depth + 1);
+	calculate_depths(node.left, nodes, depth + 1, node_index);
+	calculate_depths(node.left + 1, nodes, depth + 1, node_index);
 }
 
 void BVH8Converter::convert_greedy() {
@@ -93,7 +94,14 @@ void BVH8Converter::convert_greedy() {
 	bvh8.indices.reserve(bvh2.indices.size());
 	bvh8.nodes.clear();
 	bvh8.nodes.emplace_back(); // Root
+	hybridOutputNodeCount = 0;
+	hybridTwoChildNodeCount = 0;
+	hybridStoppedNodeCount = 0;
+	hybridExpandedNodeCount = 0;
+	hybridSingleLeafRootCount = 0;
+	hybridMaximumChildCount = 0;
 	nodeDepths.resize(bvh2.nodes.size());
+	nodeParents.resize(bvh2.nodes.size());
 	calculate_depths(0, bvh2.nodes, 0);
 
 	collapse_greedy(bvh2.nodes, bvh2.indices, 0, 0);
@@ -250,10 +258,17 @@ void BVH8Converter::get_children_greedy(int node_index, const Array<BVHNode2> & 
 			if (guRDTC) {
 				// CBTC-RD (Gu et al.): use the measured Pass-test probability only
 				// after it has at least t observations. Sparse samples fall back to
-				// the same normalized surface-area estimate as CBTC-SA/Wald.
+				// the same normalized surface-area estimate as CBTC-SA/Wald.  Alpha
+				// is defined against the candidate's immediate parent in the source
+				// binary BVH, not the root of the wide node currently being built.
+				// Frontier candidates can be at different binary depths, so using the
+				// wide-node root as the denominator changes Gu's selection order.
 				const uint64_t child_counter = counter[children[i]];
-				const uint64_t parent_counter = counter[node_index];
-				const float parent_area = nodes[node_index].aabb.surface_area();
+				const int binary_parent = nodeParents[children[i]];
+				const uint64_t parent_counter = binary_parent != INVALID
+					? counter[binary_parent] : child_counter;
+				const float parent_area = binary_parent != INVALID
+					? nodes[binary_parent].aabb.surface_area() : child.aabb.surface_area();
 				const float heuristic = child_counter >= guRDTCThreshold && parent_counter > 0
 					? static_cast<float>(child_counter) / static_cast<float>(parent_counter)
 					: (parent_area > 0.0f ? child.aabb.surface_area() / parent_area : 0.0f);
@@ -321,6 +336,82 @@ void BVH8Converter::get_children_greedy(int node_index, const Array<BVHNode2> & 
 		children[largest_index] = left;
 		children[child_count++] = left + 1;
 	}
+}
+
+void BVH8Converter::get_children_gu_hybrid(
+	int node_index,
+	const Array<BVHNode2> & nodes,
+	int children[8],
+	int & child_count) {
+	const BVHNode2 & node = nodes[node_index];
+	ASSERT(counter.size() == nodes.size());
+	++hybridOutputNodeCount;
+	// A single-instance TLAS can consist of one leaf root. Preserve the
+	// existing greedy converter's one-child representation for that case.
+	if (node.is_leaf()) {
+		children[0] = node_index;
+		child_count = 1;
+		++hybridSingleLeafRootCount;
+		hybridMaximumChildCount = Math::max(hybridMaximumChildCount, child_count);
+		return;
+	}
+
+	// Every preserved binary node is emitted as a valid two-child BVH8 node.
+	// Starting with node_index itself would recursively reproduce the same node
+	// when StopCriterion is true, so the first binary expansion is mandatory.
+	children[0] = node.left;
+	children[1] = node.left + 1;
+	child_count = 2;
+
+	// Gu et al. RDTC StopCriterion(N): visitCount(N) < t. The descendants are
+	// still encoded as BVH8 nodes, but remain binary from this point downward.
+	if (counter[node_index] < guRDTCThreshold) {
+		ASSERT(child_count == 2);
+		++hybridStoppedNodeCount;
+		++hybridTwoChildNodeCount;
+		hybridMaximumChildCount = Math::max(hybridMaximumChildCount, child_count);
+		return;
+	}
+
+	while (child_count < 8) {
+		int selected_slot = INVALID;
+		double selected_alpha = -1.0;
+		float selected_area = -1.0f;
+		for (int slot = 0; slot < child_count; ++slot) {
+			const int candidate_index = children[slot];
+			const BVHNode2 & candidate = nodes[candidate_index];
+			if (candidate.is_leaf()) continue;
+
+			const int parent_index = nodeParents[candidate_index];
+			if (parent_index == INVALID || counter[parent_index] == 0) continue;
+			const double alpha = double(counter[candidate_index]) /
+				double(counter[parent_index]);
+
+			// A candidate is an original binary node, so n_child=2 and Eq. (2)
+			// reduces to alpha > 1 - 1/2 = 0.5. Select the most beneficial
+			// candidate first to make the fixed eight-child cap deterministic.
+			if (alpha <= 0.5) continue;
+			const float area = candidate.aabb.surface_area();
+			if (selected_slot == INVALID || alpha > selected_alpha ||
+				(alpha == selected_alpha && area > selected_area)) {
+				selected_slot = slot;
+				selected_alpha = alpha;
+				selected_area = area;
+			}
+		}
+
+		if (selected_slot == INVALID) break;
+		const int left = nodes[children[selected_slot]].left;
+		children[selected_slot] = left;
+		children[child_count++] = left + 1;
+	}
+
+	ASSERT(child_count >= 2 && child_count <= 8);
+	if (child_count == 2)
+		++hybridTwoChildNodeCount;
+	else
+		++hybridExpandedNodeCount;
+	hybridMaximumChildCount = Math::max(hybridMaximumChildCount, child_count);
 }
 
 void BVH8Converter::order_children(int node_index, const Array<BVHNode2> & nodes, int children[8], int child_count) {
@@ -539,7 +630,10 @@ void BVH8Converter::collapse_greedy(const Array<BVHNode2> & nodes_bvh, const Arr
 
 	int child_count = 0;
 	int children[8] = { INVALID, INVALID, INVALID, INVALID, INVALID, INVALID, INVALID, INVALID };
-	get_children_greedy(node_index_bvh2, nodes_bvh, children, child_count);
+	if (guRDTC && guHybridBVH8)
+		get_children_gu_hybrid(node_index_bvh2, nodes_bvh, children, child_count);
+	else
+		get_children_greedy(node_index_bvh2, nodes_bvh, children, child_count);
 	ASSERT(child_count <= 8);
 	order_children(node_index_bvh2, nodes_bvh, children, child_count);
 

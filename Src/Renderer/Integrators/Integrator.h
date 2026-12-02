@@ -10,6 +10,7 @@
 
 #include "BVH/Builders/SAHBuilder.h"
 #include "BVH/Converters/BVHConverter.h"
+#include "BVH/GuHybrid.h"
 
 #include "Renderer/Scene.h"
 
@@ -171,10 +172,18 @@ struct Integrator {
 
 	CUDAMemory::Ptr<CUDATriangle> ptr_triangles;
 	CUDAMemory::Ptr<int>          ptr_triangle_material_ids;
+	CUDAMemory::Ptr<CUDATriangle> ptr_triangles_wide;
+	CUDAMemory::Ptr<int>          ptr_triangle_material_ids_wide;
 
 	CUDAMemory::Ptr<BVHNode2>  ptr_bvh_nodes_2;
 	CUDAMemory::Ptr<BVHNode4>  ptr_bvh_nodes_4;
 	CUDAMemory::Ptr<BVHNode8>  ptr_bvh_nodes_8;
+	CUDAMemory::Ptr<GuHybridNode> ptr_gu_hybrid_nodes;
+	CUDAMemory::Ptr<uint32_t> ptr_gu_hybrid_mesh_root_refs;
+	size_t gu_hybrid_node_capacity = 0;
+	Array<GuHybridNode> gu_hybrid_nodes;
+	Array<uint32_t> gu_hybrid_mesh_root_refs;
+	uint32_t gu_hybrid_tlas_root_ref = 0;
 	//jichan add
 	CUDAMemory::Ptr<uint64_t>  ptr_bvh_counter;
 	CUDAMemory::Ptr<uint64_t>  ptr_bvh_counter_shadow;
@@ -239,6 +248,8 @@ struct Integrator {
 		COLLECTING_COUNTERS,
 		WARMING_UP_FPS,
 		MEASURING_FPS,
+		GU_SAMPLING_FRAME,
+		GU_RENDERING_FRAME,
 		FINISHED
 	};
 	ExperimentState experiment_state = ExperimentState::IDLE;
@@ -255,6 +266,13 @@ struct Integrator {
 	bool russian_roulette_disabled_for_counter_collection = false;
 	bool russian_roulette_before_counter_collection = true;
 	uint64_t guRDTCThreshold = 32ull;
+	uint64_t guHybridOutputNodeCount = 0;
+	uint64_t guHybridTwoChildNodeCount = 0;
+	uint64_t guHybridStoppedNodeCount = 0;
+	uint64_t guHybridExpandedNodeCount = 0;
+	uint64_t guHybridVisitedNodeCount = 0;
+	uint64_t guHybridSingleLeafRootCount = 0;
+	int guHybridMaximumChildCount = 0;
 	BVHType source_bvh_type = BVHType::BVH;
 	BVHType target_wide_bvh_type = BVHType::BVH8;
 
@@ -264,6 +282,54 @@ struct Integrator {
 		waldCollapse = cpu_config.enable_wald_collapse;
 		guRDTC = cpu_config.enable_gu_rdtc;
 		guRDTCThreshold = cpu_config.gu_rdtc_threshold;
+		if (cpu_config.enable_gu_hybrid_bvh8 && !guRDTC) {
+			IO::print("Gu hybrid BVH8 requires --gu-rdtc true.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_hybrid_bvh2 && !guRDTC) {
+			IO::print("Gu BVH2-preserving hybrid requires --gu-rdtc true.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_hybrid_bvh2 && cpu_config.enable_gu_hybrid_bvh8) {
+			IO::print("Select either --gu-hybrid-bvh2 or legacy --gu-hybrid-bvh8, not both.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_hybrid_bvh2 && cpu_config.separate_primary_shadow_counters) {
+			IO::print("Gu BVH2-preserving hybrid currently requires one distribution-specific counter stream.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_sparse_pixel_sampling && !guRDTC) {
+			IO::print("Gu sparse-pixel sampling requires --gu-rdtc true.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_sparse_pixel_sampling &&
+			(cpu_config.enable_vertex_counter_rays || cpu_config.counter_quaternions_per_position > 0)) {
+			IO::print("Gu sparse-pixel sampling cannot be combined with vertex or quaternion counter rays.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_sparse_pixel_sampling && cpu_config.use_enclosed_camera_views) {
+			IO::print("Gu sparse-pixel sampling uses camera_keyframes, not enclosed_camera_views.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_paper_sampling && !cpu_config.enable_gu_sparse_pixel_sampling) {
+			IO::print("Gu paper sampling requires --gu-sparse-pixels true.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_paper_sampling && cpu_config.counter_collection_bounces < 2) {
+			IO::print("Gu paper sampling requires --counter-bounces at least 2.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_pipeline_timing && !guRDTC) {
+			IO::print("Gu pipeline timing requires --gu-rdtc true.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_gu_per_frame_pipeline &&
+			(!guRDTC || !cpu_config.enable_gu_sparse_pixel_sampling ||
+			 !cpu_config.enable_bvh2_to_bvh8_experiment ||
+			 !cpu_config.enable_bvh_counter_collection)) {
+			IO::print("Gu per-frame pipeline requires BVH2->BVH8, counter collection, --gu-rdtc true and --gu-sparse-pixels true.\n"_sv);
+			IO::exit(1);
+		}
 		if (cpu_config.counter_quaternions_per_position > 0 && cpu_config.enable_vertex_counter_rays) {
 			IO::print("Uniform camera-quaternion counter sampling cannot be combined with vertex counter rays.\n"_sv);
 			IO::exit(1);
@@ -287,7 +353,10 @@ struct Integrator {
 			// A geometric collapse does not consume traversal counters. Do not run
 			// the BVH2 collection pass or allocate its counter buffers in that case.
 			counter_mode = cpu_config.enable_bvh_counter_collection && (counterCollapse || guRDTC);
-			if (counter_mode || cpu_config.enable_bounce_ray_count_dump) {
+			if (cpu_config.enable_gu_per_frame_pipeline) {
+				gpu_config.num_bounces = cpu_config.counter_collection_bounces;
+				experiment_state = ExperimentState::GU_SAMPLING_FRAME;
+			} else if (counter_mode || cpu_config.enable_bounce_ray_count_dump) {
 				gpu_config.num_bounces = cpu_config.counter_collection_bounces;
 				if (cpu_config.disable_russian_roulette_during_counter_collection) {
 					russian_roulette_before_counter_collection = gpu_config.enable_russian_roulette;
@@ -403,4 +472,6 @@ struct Integrator {
 
 	//jichan add
 	void collapseBVH();
+	void build_gu_hybrid_bvh2();
+	void activate_source_bvh2();
 };
