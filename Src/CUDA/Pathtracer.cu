@@ -117,6 +117,30 @@ struct BufferSizes {
 
 __device__ BufferSizes buffer_sizes;
 
+// Optional host-provided storage used only by the BVH2 bounce-distribution
+// measurement. Each trace-kernel launch contributes its complete input queue.
+// Shadow rays deliberately remain excluded: the BVH traversal counters being
+// analysed are collected from camera/path rays only.
+__device__ __constant__ unsigned long long * bounce_ray_counts;
+
+// Counter-only paths use the regular traversal, sorting and BSDF machinery,
+// but carry a synthetic path id instead of a framebuffer pixel index.
+__device__ __constant__ bool counter_only_mode;
+__device__ __constant__ bool vertex_counter_shadow_nee;
+__device__ __constant__ bool quaternion_counter_batched_mode;
+
+struct VertexCounterSeed {
+	float3 position;
+	float3 normal;
+};
+
+struct QuaternionCounterDirection {
+	float3 direction;
+};
+
+__device__ __constant__ const VertexCounterSeed * vertex_counter_seeds;
+__device__ __constant__ const QuaternionCounterDirection * quaternion_counter_directions;
+
 __device__ __constant__ Camera camera;
 
 __device__ PixelQuery pixel_query = { INVALID, INVALID, INVALID };
@@ -140,20 +164,78 @@ extern "C" __global__ void kernel_generate(int sample_index, int pixel_offset, i
 	ray_buffer_trace->pixel_index_and_flags[index] = pixel_index;
 }
 
+extern "C" __global__ void kernel_generate_quaternion_counter(
+	int path_index_base, int direction_base, int direction_offset, int ray_count) {
+	int index = blockIdx.x * blockDim.x + threadIdx.x;
+	if (index >= ray_count) return;
+
+	// Directions are generated once from the fixed host-side Shoemake
+	// quaternions. All rays in this launch share the current path position.
+	float3 direction = quaternion_counter_directions[direction_base + direction_offset + index].direction;
+
+	TraceBuffer * ray_buffer_trace = get_ray_buffer_trace(0);
+	ray_buffer_trace->traversal_data.ray_origin.set(index, camera.position);
+	ray_buffer_trace->traversal_data.ray_direction.set(index, direction);
+	ray_buffer_trace->pixel_index_and_flags[index] = unsigned(path_index_base + direction_offset + index) & ~FLAGS_ALL;
+}
+
+extern "C" __global__ void kernel_generate_vertex_counter(
+	int sample_index,
+	int ray_offset,
+	int ray_count,
+	int rays_per_vertex
+) {
+	int index = blockIdx.x * blockDim.x + threadIdx.x;
+	if (index >= ray_count) return;
+
+	unsigned path_index = unsigned(index + ray_offset);
+	unsigned vertex_index = path_index / unsigned(rays_per_vertex);
+	VertexCounterSeed seed = vertex_counter_seeds[vertex_index];
+
+	// Keep the launch direction independent from BSDF_0, which is consumed if
+	// this path reaches a surface at bounce zero.
+	float2 random_direction = random<SampleDimension::FILTER>(path_index, 0, sample_index);
+	float3 direction_local = sample_cosine_weighted_direction(random_direction.x, random_direction.y);
+	float3 tangent;
+	float3 bitangent;
+	orthonormal_basis(seed.normal, tangent, bitangent);
+	float3 direction = normalize(local_to_world(direction_local, tangent, bitangent, seed.normal));
+
+	TraceBuffer * ray_buffer_trace = get_ray_buffer_trace(0);
+	ray_buffer_trace->traversal_data.ray_origin.set(
+		index, ray_origin_epsilon_offset(seed.position, direction, seed.normal));
+	ray_buffer_trace->traversal_data.ray_direction.set(index, direction);
+	// The top two bits are reserved for path flags in subsequent bounces.
+	ray_buffer_trace->pixel_index_and_flags[index] = path_index & ~FLAGS_ALL;
+}
+
 extern "C" __global__ void kernel_trace_bvh2(int bounce) {
+	if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+		threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0 && bounce_ray_counts) {
+		atomicAdd(&bounce_ray_counts[bounce], static_cast<unsigned long long>(buffer_sizes.trace[bounce]));
+	}
 	bvh2_trace(&get_ray_buffer_trace(bounce)->traversal_data, buffer_sizes.trace[bounce], &buffer_sizes.rays_retired[bounce]);
 }
 
 extern "C" __global__ void kernel_trace_bvh4(int bounce) {
+	if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+		threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0 && bounce_ray_counts) {
+		atomicAdd(&bounce_ray_counts[bounce], static_cast<unsigned long long>(buffer_sizes.trace[bounce]));
+	}
 	bvh4_trace(&get_ray_buffer_trace(bounce)->traversal_data, buffer_sizes.trace[bounce], &buffer_sizes.rays_retired[bounce]);
 }
 
 extern "C" __global__ void kernel_trace_bvh8(int bounce) {
+	if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+		threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0 && bounce_ray_counts) {
+		atomicAdd(&bounce_ray_counts[bounce], static_cast<unsigned long long>(buffer_sizes.trace[bounce]));
+	}
 	bvh8_trace(&get_ray_buffer_trace(bounce)->traversal_data, buffer_sizes.trace[bounce], &buffer_sizes.rays_retired[bounce]);
 }
 
 extern "C" __global__ void kernel_trace_shadow_bvh2(int bounce) {
 	bvh2_trace_shadow(&ray_buffer_shadow.traversal_data, buffer_sizes.shadow[bounce], &buffer_sizes.rays_retired_shadow[bounce], [bounce](int ray_index) {
+		if (counter_only_mode) return;
 		float4 illumination_and_pixel_index = ray_buffer_shadow.illumination_and_pixel_index[ray_index];
 		float3 illumination = make_float3(illumination_and_pixel_index);
 		int    pixel_index  = __float_as_int(illumination_and_pixel_index.w);
@@ -169,6 +251,7 @@ extern "C" __global__ void kernel_trace_shadow_bvh2(int bounce) {
 
 extern "C" __global__ void kernel_trace_shadow_bvh4(int bounce) {
 	bvh4_trace_shadow(&ray_buffer_shadow.traversal_data, buffer_sizes.shadow[bounce], &buffer_sizes.rays_retired_shadow[bounce], [bounce](int ray_index) {
+		if (counter_only_mode) return;
 		float4 illumination_and_pixel_index = ray_buffer_shadow.illumination_and_pixel_index[ray_index];
 		float3 illumination = make_float3(illumination_and_pixel_index);
 		int    pixel_index  = __float_as_int(illumination_and_pixel_index.w);
@@ -184,6 +267,7 @@ extern "C" __global__ void kernel_trace_shadow_bvh4(int bounce) {
 
 extern "C" __global__ void kernel_trace_shadow_bvh8(int bounce) {
 	bvh8_trace_shadow(&ray_buffer_shadow.traversal_data, buffer_sizes.shadow[bounce], &buffer_sizes.rays_retired_shadow[bounce], [bounce](int ray_index) {
+		if (counter_only_mode) return;
 		float4 illumination_and_pixel_index = ray_buffer_shadow.illumination_and_pixel_index[ray_index];
 		float3 illumination = make_float3(illumination_and_pixel_index);
 		int    pixel_index  = __float_as_int(illumination_and_pixel_index.w);
@@ -204,7 +288,7 @@ __device__ bool russian_roulette(int pixel_index, int bounce, int sample_index, 
 	}
 	if (config.enable_russian_roulette && bounce > 0) {
 		float3 throughput_with_albedo = throughput;
-		if (config.enable_svgf) {
+		if (config.enable_svgf && !counter_only_mode) {
 			throughput_with_albedo *= make_float3(aov_framebuffer_get(AOVType::ALBEDO, pixel_index));
 		}
 
@@ -237,6 +321,10 @@ extern "C" __global__ void kernel_sort(int bounce, int sample_index) {
 
 	unsigned pixel_index_and_flags = ray_buffer_trace->pixel_index_and_flags[index];
 	int      pixel_index = pixel_index_and_flags & ~FLAGS_ALL;
+	// Before batching, quaternion counter path n used n as both its synthetic
+	// pixel id and sample index. Preserve that exact RNG stream per ray even
+	// though a whole direction set now shares one kernel launch.
+	if (quaternion_counter_batched_mode) sample_index = pixel_index;
 
 	int x = pixel_index % screen_pitch;
 	int y = pixel_index / screen_pitch;
@@ -328,6 +416,7 @@ extern "C" __global__ void kernel_sort(int bounce, int sample_index) {
 
 	// If we didn't hit anything, sample the Sky
 	if (hit.triangle_id == INVALID) {
+		if (counter_only_mode) return;
 		float3 illumination = throughput * sample_sky(ray_direction);
 
 		if (bounce == 0) {
@@ -344,7 +433,7 @@ extern "C" __global__ void kernel_sort(int bounce, int sample_index) {
 		return;
 	}
 
-	if (bounce == 0 && pixel_query.pixel_index == pixel_index) {
+	if (!counter_only_mode && bounce == 0 && pixel_query.pixel_index == pixel_index) {
 		pixel_query.mesh_id     = hit.mesh_id;
 		pixel_query.triangle_id = hit.triangle_id;
 	}
@@ -354,6 +443,7 @@ extern "C" __global__ void kernel_sort(int bounce, int sample_index) {
 	MaterialType material_type = material_get_type(material_id);
 
 	if (material_type == MaterialType::LIGHT) {
+		if (counter_only_mode) return;
 		// Obtain the Light's position and normal
 		TrianglePos light_triangle = triangle_get_positions(hit.triangle_id);
 
@@ -580,32 +670,59 @@ __device__ void next_event_estimation_punctual(
 ) {
 	if (punctual_light_count <= 0) return;
 
-	float u = random<SampleDimension::NEE_PUNCTUAL>(pixel_index, bounce, sample_index).x;
-	int light_index = min(int(u * punctual_light_count), punctual_light_count - 1);
-	PunctualLight light = punctual_lights[light_index];
+	for (int light_index = 0; light_index < punctual_light_count; ++light_index) {
+		PunctualLight light = punctual_lights[light_index];
 
-	float3 light_position = make_float3(light.position_and_range);
-	float3 to_light = light_position - hit_point;
-	float distance_to_light = length(to_light);
-	float range = light.position_and_range.w;
-	if (distance_to_light <= 0.0f || (range > 0.0f && distance_to_light > range)) return;
-	to_light /= distance_to_light;
+		float3 light_position = make_float3(light.position_and_range);
+		float3 to_light = light_position - hit_point;
+		float distance_to_light = length(to_light);
+		float range = light.position_and_range.w;
+		if (distance_to_light <= 0.0f || (range > 0.0f && distance_to_light > range)) continue;
+		to_light /= distance_to_light;
 
-	float3 bsdf_value;
-	float bsdf_pdf;
-	if (!bsdf.eval(to_light, dot(to_light, normal), bsdf_value, bsdf_pdf)) return;
+		float3 bsdf_value;
+		float bsdf_pdf;
+		if (!bsdf.eval(to_light, dot(to_light, normal), bsdf_value, bsdf_pdf)) continue;
 
-	float3 radiant_intensity = make_float3(light.color_and_intensity) * light.color_and_intensity.w;
-	float3 illumination = throughput * bsdf_value * radiant_intensity
-		* (float(punctual_light_count) / square(distance_to_light));
+		float3 radiant_intensity = make_float3(light.color_and_intensity) * light.color_and_intensity.w;
+		float attenuation = 1.0f / square(distance_to_light);
+		if (light.sg_pika_parameters.x > 0.5f && range > 0.0f) {
+			// Match SG_PIKA's artist-oriented bounded attenuation. This is kept
+			// isolated from normal KHR_lights_punctual assets, which use inverse-square.
+			const float alpha = 0.6f;
+			const float beta = 0.8f;
+			const float gamma = 0.05f;
+			const float window = square(fmaxf(0.0f, 1.0f - powf(distance_to_light / range, 4.0f)));
+			float curve;
+			if (distance_to_light <= range * alpha) {
+				const float m = distance_to_light / (alpha * range);
+				const float n = 1.0f - 1.0f / beta;
+				curve = 1.0f / (m * n * (m - 2.0f) + 1.0f);
+			} else {
+				const float m = alpha * range;
+				const float n = 1.0f / beta;
+				const float intensity_max = fmaxf(radiant_intensity.x, fmaxf(radiant_intensity.y, radiant_intensity.z));
+				const float denominator = (1.0f / square(range - m)) * (intensity_max / gamma - n) * square(distance_to_light - m) + n;
+				curve = 1.0f / denominator;
+			}
+			attenuation = window * clamp(curve, 0.001f, 1.0f);
+		}
+		float3 illumination = throughput * bsdf_value * radiant_intensity * attenuation;
 
-	hit_point = ray_origin_epsilon_offset(hit_point, to_light, geometric_normal);
-	int shadow_ray_index = atomicAdd(&buffer_sizes.shadow[bounce], 1);
-	ray_buffer_shadow.traversal_data.ray_origin.set(shadow_ray_index, hit_point);
-	ray_buffer_shadow.traversal_data.ray_direction.set(shadow_ray_index, to_light);
-	ray_buffer_shadow.traversal_data.max_distance[shadow_ray_index] = distance_to_light;
-	ray_buffer_shadow.illumination_and_pixel_index[shadow_ray_index] = make_float4(
-		illumination.x, illumination.y, illumination.z, __int_as_float(pixel_index));
+		float3 shadow_ray_origin = ray_origin_epsilon_offset(hit_point, to_light, geometric_normal);
+		// The Bistro assets place several analytic point lights inside their visible
+		// lantern meshes.  Match SG_PIKA's lightBias convention: keep the lighting
+		// distance for attenuation, but stop the shadow segment shortly before the
+		// analytic light position so that its enclosing fixture cannot self-occlude it.
+		constexpr float punctual_light_endpoint_bias = 0.5f;
+		float shadow_max_distance = fmaxf(0.0f, distance_to_light - punctual_light_endpoint_bias);
+		int shadow_ray_index = atomicAdd(&buffer_sizes.shadow[bounce], 1);
+		ray_buffer_shadow.traversal_data.ray_origin.set(shadow_ray_index, shadow_ray_origin);
+		ray_buffer_shadow.traversal_data.ray_direction.set(shadow_ray_index, to_light);
+		ray_buffer_shadow.traversal_data.max_distance[shadow_ray_index] = shadow_max_distance;
+		ray_buffer_shadow.illumination_and_pixel_index[shadow_ray_index] = make_float4(
+			illumination.x, illumination.y, illumination.z, __int_as_float(pixel_index));
+	}
 }
 
 template<typename BSDF>
@@ -621,29 +738,29 @@ __device__ void next_event_estimation_directional(
 ) {
 	if (directional_light_count <= 0) return;
 
-	float u = random<SampleDimension::NEE_DIRECTIONAL>(pixel_index, bounce, sample_index).x;
-	int light_index = min(int(u * directional_light_count), directional_light_count - 1);
-	DirectionalLight light = directional_lights[light_index];
-	float3 to_light = -make_float3(light.direction);
+	for (int light_index = 0; light_index < directional_light_count; ++light_index) {
+		DirectionalLight light = directional_lights[light_index];
+		float3 to_light = -make_float3(light.direction);
 
-	float3 bsdf_value;
-	float bsdf_pdf;
-	if (!bsdf.eval(to_light, dot(to_light, normal), bsdf_value, bsdf_pdf)) return;
+		float3 bsdf_value;
+		float bsdf_pdf;
+		if (!bsdf.eval(to_light, dot(to_light, normal), bsdf_value, bsdf_pdf)) continue;
 
-	float3 radiance = make_float3(light.color_and_intensity) * light.color_and_intensity.w;
-	float3 illumination = throughput * bsdf_value * radiance * float(directional_light_count);
+		float3 radiance = make_float3(light.color_and_intensity) * light.color_and_intensity.w;
+		float3 illumination = throughput * bsdf_value * radiance;
 
-	hit_point = ray_origin_epsilon_offset(hit_point, to_light, geometric_normal);
-	int shadow_ray_index = atomicAdd(&buffer_sizes.shadow[bounce], 1);
-	ray_buffer_shadow.traversal_data.ray_origin.set(shadow_ray_index, hit_point);
-	ray_buffer_shadow.traversal_data.ray_direction.set(shadow_ray_index, to_light);
-	ray_buffer_shadow.traversal_data.max_distance[shadow_ray_index] = INFINITY;
-	ray_buffer_shadow.illumination_and_pixel_index[shadow_ray_index] = make_float4(
-		illumination.x,
-		illumination.y,
-		illumination.z,
-		__int_as_float(pixel_index)
-	);
+		float3 shadow_ray_origin = ray_origin_epsilon_offset(hit_point, to_light, geometric_normal);
+		int shadow_ray_index = atomicAdd(&buffer_sizes.shadow[bounce], 1);
+		ray_buffer_shadow.traversal_data.ray_origin.set(shadow_ray_index, shadow_ray_origin);
+		ray_buffer_shadow.traversal_data.ray_direction.set(shadow_ray_index, to_light);
+		ray_buffer_shadow.traversal_data.max_distance[shadow_ray_index] = INFINITY;
+		ray_buffer_shadow.illumination_and_pixel_index[shadow_ray_index] = make_float4(
+			illumination.x,
+			illumination.y,
+			illumination.z,
+			__int_as_float(pixel_index)
+		);
+	}
 }
 
 template<typename BSDF, PackedMaterialBuffer * packed_material_buffer>
@@ -664,6 +781,7 @@ __device__ void shade_material(int bounce, int sample_index, int buffer_size) {
 
 	unsigned pixel_index_and_flags = material_buffer.buffer->pixel_index_and_flags[index];
 	int      pixel_index = pixel_index_and_flags & ~FLAGS_ALL;
+	if (quaternion_counter_batched_mode) sample_index = pixel_index;
 
 	bool inside_medium = pixel_index_and_flags & FLAG_INSIDE_MEDIUM;
 
@@ -736,9 +854,17 @@ __device__ void shade_material(int bounce, int sample_index, int buffer_size) {
 		curvature = -curvature;
 	}
 
-	// Construct TBN frame
+	// Build TBN from geometric/UV derivatives. This makes glTF normal maps work
+	// even for primitives without a supplied TANGENT attribute.
 	float3 tangent, bitangent;
-	orthonormal_basis(normal, tangent, bitangent);
+	float uv_determinant = hit_triangle.tex_coord_edge_1.x * hit_triangle.tex_coord_edge_2.y - hit_triangle.tex_coord_edge_1.y * hit_triangle.tex_coord_edge_2.x;
+	if (fabsf(uv_determinant) > 1e-8f) {
+		tangent = (hit_triangle.position_edge_1 * hit_triangle.tex_coord_edge_2.y - hit_triangle.position_edge_2 * hit_triangle.tex_coord_edge_1.y) / uv_determinant;
+		tangent = normalize(tangent - normal * dot(normal, tangent));
+		bitangent = normalize(cross(normal, tangent)) * (uv_determinant < 0.0f ? -1.0f : 1.0f);
+	} else {
+		orthonormal_basis(normal, tangent, bitangent);
+	}
 
 	float3 omega_i = world_to_local(-ray_direction, tangent, bitangent, normal);
 
@@ -747,7 +873,7 @@ __device__ void shade_material(int bounce, int sample_index, int buffer_size) {
 	// Initialize BSDF
 	int material_id = triangle_get_material_id(hit.mesh_id, hit.triangle_id);
 	float3 emissive = material_get_emission(material_id, tex_coord.x, tex_coord.y);
-	if (vmax_max(emissive.x, emissive.y, emissive.z) > 0.0f) {
+	if (!counter_only_mode && vmax_max(emissive.x, emissive.y, emissive.z) > 0.0f) {
 		float3 illumination = throughput * emissive;
 		aov_framebuffer_add(AOVType::RADIANCE, pixel_index, make_float4(illumination));
 		if (bounce == 0) {
@@ -789,15 +915,16 @@ __device__ void shade_material(int bounce, int sample_index, int buffer_size) {
 		}
 
 		bsdf.calc_albedo(bounce, pixel_index, throughput, tex_coord, lod);
-	} else if (bounce == 0) {
+		omega_i = world_to_local(-ray_direction, bsdf.tangent, bsdf.bitangent, bsdf.normal);
+		if (omega_i.z <= 0.0f) return;
+		bsdf.omega_i = omega_i;
+	} else if (bounce == 0 && !counter_only_mode) {
 		aov_framebuffer_set(AOVType::ALBEDO, pixel_index, make_float4(1.0f));
 	}
 
 	// Alpha-tested glTF geometry is present in the BVH as ordinary triangles.
-	// When its texel fails the coverage test, continue the *incoming* ray so it
-	// can hit the geometry behind the carrier triangle instead of shading its
-	// rectangular quad. This is the software-tracing equivalent of an any-hit
-	// alpha rejection.
+	// Continue the incoming ray when its texel fails coverage, equivalent to an
+	// any-hit alpha rejection in a hardware ray tracer.
 	if (bsdf.is_alpha_masked_out()) {
 		int index_out = atomicAdd(&buffer_sizes.trace[bounce + 1], 1);
 		TraceBuffer * ray_buffer_trace = get_ray_buffer_trace(bounce + 1);
@@ -820,7 +947,7 @@ __device__ void shade_material(int bounce, int sample_index, int buffer_size) {
 		return;
 	}
 
-	if (bounce == 0) {
+	if (bounce == 0 && !counter_only_mode) {
 		aov_framebuffer_set(AOVType::NORMAL,   pixel_index, make_float4(normal));
 		aov_framebuffer_set(AOVType::POSITION, pixel_index, make_float4(hit_point));
 	}
@@ -831,7 +958,7 @@ __device__ void shade_material(int bounce, int sample_index, int buffer_size) {
 	}
 
 	// Emit GBuffers if SVGF is enabled
-	if (bounce == 0 && config.enable_svgf) {
+	if (!counter_only_mode && bounce == 0 && config.enable_svgf) {
 		float3 hit_point_prev = hit_point_local;
 
 		Matrix3x4 world_prev = mesh_get_transform_prev(hit.mesh_id);
@@ -843,7 +970,7 @@ __device__ void shade_material(int bounce, int sample_index, int buffer_size) {
 	}
 
 	// Next Event Estimation
-	if (config.enable_next_event_estimation && bsdf.allow_nee()) {
+	if ((!counter_only_mode || vertex_counter_shadow_nee) && config.enable_next_event_estimation && bsdf.allow_nee()) {
 		if (lights_total_weight > 0.0f) {
 			next_event_estimation(pixel_index, bounce, sample_index, bsdf, medium_id, hit_point, normal, geometric_normal, throughput);
 		}

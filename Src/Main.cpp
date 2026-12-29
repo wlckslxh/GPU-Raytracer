@@ -76,14 +76,17 @@ static void init_integrator(OwnPtr<Integrator> & integrator, const Window & wind
 int main(int num_args, char ** args) {
 	Args::parse(num_args, args);
 	if (cpu_config.scene_filenames.size() == 0) {
+		//cpu_config.scene_filenames.push_back("Data/sponza/scene.xml"_sv);
 		cpu_config.scene_filenames.push_back("Data/models_0930/bistroexterior_mod_etc1s/bistroexterior_mod.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/bistrointerior_etc1s/Bistrointerior.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/intelSponza_mod_etc1s/intelSponza_mod.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/sanMiguel_etc1s/sanMiguel.json"_sv);
 		//cpu_config.scene_filenames.push_back("Data/models_0930/sponza_mod_etc1s/sponza_mod.json"_sv);
+		//cpu_config.scene_filenames.push_back("Data/bistroexterior/bistroexterior.gltf"_sv);
 	}
 	if (cpu_config.sky_filename.is_empty()) {
-		cpu_config.sky_filename = "Data/Skies/sky_15.hdr"_sv;
+		//cpu_config.sky_filename = "Data/Skies/sky_15.hdr"_sv;
+		cpu_config.sky_filename = "Data/models_0930/cubeMapTextures/blueSky.ktx"_sv;
 	}
 
 	Timer timer = { };
@@ -109,6 +112,32 @@ int main(int num_args, char ** args) {
 
 	LinearAllocator<MEGABYTES(1)> scene_allocator;
 	Scene scene(&scene_allocator);
+	if (cpu_config.camera_keyframe_sample_index >= 0 && cpu_config.counter_camera_view_index >= 0) {
+		IO::print("Only one of --camera-keyframe-sample and --counter-camera-view may be selected.\n"_sv);
+		IO::exit(1);
+	}
+	if (cpu_config.camera_keyframe_sample_index >= 0) {
+		const int sample_index = cpu_config.camera_keyframe_sample_index;
+		const int sample_count = cpu_config.camera_keyframe_sample_count;
+		if (sample_count <= 0 || sample_index >= sample_count ||
+			!scene.set_camera_keyframe_sample(static_cast<uint64_t>(sample_index), static_cast<uint64_t>(sample_count))) {
+			IO::print("Camera keyframe sample {}/{} is invalid or the scene has no usable camera_keyframes.\n"_sv,
+				sample_index + 1, sample_count);
+			IO::exit(1);
+		}
+		IO::print("Rendering camera keyframe sample {}/{}\n"_sv, sample_index + 1, sample_count);
+	}
+	if (cpu_config.counter_camera_view_index >= 0) {
+		const size_t view_index = static_cast<size_t>(cpu_config.counter_camera_view_index);
+		if (view_index >= scene.counter_camera_views.size()) {
+			IO::print("Counter camera view {} is out of range; scene contains {} view(s).\n"_sv,
+				view_index + 1, scene.counter_camera_views.size());
+			IO::exit(1);
+		}
+		scene.set_counter_camera_sample(view_index, scene.counter_camera_views.size());
+		IO::print("Rendering counter camera view {}/{}\n"_sv,
+			view_index + 1, scene.counter_camera_views.size());
+	}
 
 	OwnPtr<Integrator> integrator = nullptr;
 
@@ -136,6 +165,7 @@ int main(int num_args, char ** args) {
 	timing.time_of_last_screenshot = INVALID;
 
 	LinearAllocator<MEGABYTES(16)> frame_allocator;
+	size_t counter_camera_preview_index = 0;
 
 	// Render loop
 	while (!window.is_closed) {
@@ -151,9 +181,7 @@ int main(int num_args, char ** args) {
 
 		window.render_framebuffer();
 
-		// A sample count is unrelated to the multi-stage rebuild experiment.
-		// Exit only after its final FPS/metadata CSV output is committed.
-		if (cpu_config.exit_after_rebuild_statistics && integrator->has_written_rebuild_statistics()) {
+		if (cpu_config.exit_after_experiment && integrator->experiment_finished) {
 			break;
 		}
 
@@ -174,6 +202,14 @@ int main(int num_args, char ** args) {
 			capture_screen(window, *integrator.get(), screenshot_name);
 
 			timing.time_of_last_screenshot = timing.now;
+		}
+		if (!cpu_config.enable_bvh2_to_bvh8_experiment && !cpu_config.enable_bvh2_to_bvh4_experiment && Input::is_key_pressed(SDL_SCANCODE_V) &&
+			scene.counter_camera_views.size() > 0) {
+			scene.set_counter_camera_sample(counter_camera_preview_index, scene.counter_camera_views.size());
+			integrator->invalidated_camera = true;
+			IO::print("Previewing counter camera view {}/{}\n"_sv,
+				counter_camera_preview_index + 1, scene.counter_camera_views.size());
+			counter_camera_preview_index = (counter_camera_preview_index + 1) % scene.counter_camera_views.size();
 		}
 
 		if (ImGui::IsMouseClicked(1)) {
@@ -631,12 +667,12 @@ static void draw_gui(Window & window, Integrator & integrator) {
 							integrator.invalidated_materials |= ImGui::SliderFloat("Roughness", &material.linear_roughness, 0.0f, 1.0f);
 							break;
 						}
-					case Material::Type::PBR_METALLIC_ROUGHNESS: {
-						integrator.invalidated_materials |= ImGui::ColorEdit3("Base Color", &material.diffuse.x);
-						integrator.invalidated_materials |= ImGui::SliderFloat("Metallic", &material.metallic, 0.0f, 1.0f);
-						integrator.invalidated_materials |= ImGui::SliderFloat("Roughness", &material.linear_roughness, 0.0f, 1.0f);
-						break;
-					}
+						case Material::Type::PBR_METALLIC_ROUGHNESS: {
+							integrator.invalidated_materials |= ImGui::ColorEdit3("Base Color", &material.diffuse.x);
+							integrator.invalidated_materials |= ImGui::SliderFloat("Metallic", &material.metallic, 0.0f, 1.0f);
+							integrator.invalidated_materials |= ImGui::SliderFloat("Roughness", &material.linear_roughness, 0.0f, 1.0f);
+							break;
+						}
 						case Material::Type::DIELECTRIC: {
 							if (ImGui::Button("+##NewMedium")) {
 								Medium new_medium = { };

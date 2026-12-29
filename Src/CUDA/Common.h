@@ -66,10 +66,8 @@ struct GPUConfig {
 	float sigma_l = 10.0f;
 };
 
-// Rendering is performed in batches of BATCH_SIZE pixels.  Keep this aligned
-// with the default CUDA render target in Config.h (not the SDL window size),
-// so the default 2560x1440 render is processed in one batch.  Larger batches
-// reduce per-batch launch/synchronization overhead, but require more GPU memory.
+// Rendering is performance in batches of BATCH_SIZE pixels
+// Larger batches are more efficient, but also require more GPU memory
 #define BATCH_SIZE (2560 * 1440)
 
 
@@ -105,9 +103,15 @@ struct GPUConfig {
 // BVH
 #define BVH_STACK_SIZE 32
 
+// Counter-aware BVH4 DP trees can remain substantially deeper than BVH8
+// trees. Keep their thread-local traversal stack separate so increasing it
+// does not change the established BVH2/BVH8 kernels or their measurements.
+#define BVH4_STACK_SIZE 128
+
 // Portion of the Stack that resides in Shared Memory
 #define SHARED_STACK_SIZE 8
 static_assert(SHARED_STACK_SIZE < BVH_STACK_SIZE, "Shared Stack size must be strictly smaller than total Stack size");
+static_assert(SHARED_STACK_SIZE < BVH4_STACK_SIZE, "Shared Stack size must be strictly smaller than the BVH4 Stack size");
 
 
 // Used to perform mouse interaction with objects in the scene

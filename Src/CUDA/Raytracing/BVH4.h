@@ -79,7 +79,7 @@ __device__ inline void unpack_bvh4_node(unsigned packed, int & index, int & id) 
 __device__ inline void bvh4_trace(TraversalData * traversal_data, int ray_count, int * rays_retired) {
 	extern __shared__ unsigned shared_stack_bvh4[];
 
-	unsigned stack[BVH_STACK_SIZE - SHARED_STACK_SIZE];
+	unsigned stack[BVH4_STACK_SIZE - SHARED_STACK_SIZE];
 	int stack_size = 0;
 
 	int    ray_index;
@@ -183,7 +183,7 @@ template<typename OnMissCallback>
 __device__ inline void bvh4_trace_shadow(ShadowTraversalData * traversal_data, int ray_count, int * rays_retired, OnMissCallback callback) {
 	extern __shared__ unsigned shared_stack_bvh4[];
 
-	unsigned stack[BVH_STACK_SIZE - SHARED_STACK_SIZE];
+	unsigned stack[BVH4_STACK_SIZE - SHARED_STACK_SIZE];
 	int stack_size = 0;
 
 	int ray_index;

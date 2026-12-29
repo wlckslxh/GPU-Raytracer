@@ -16,6 +16,35 @@ enum struct OutputFormat {
 	PPM
 };
 
+enum struct CounterCostMode {
+	ADDITIVE,
+	COUNTER_ONLY,
+	MAXIMUM
+};
+
+// Mutually exclusive geometric metrics for the greedy Wald BVH8 collapse.
+// SURFACE_AREA preserves the original implementation. The alternatives are
+// intentionally selected by one enum so experimental penalties cannot be
+// combined accidentally.
+enum struct WaldCollapseMetric {
+	SURFACE_AREA,
+	SUBTREE_SAH,
+	PRIMITIVE_PENALTY,
+	FRONTIER_OVERLAP
+};
+
+enum struct CounterQuaternionDistribution {
+	UNIFORM,
+	WORLD_HORIZON_SINE,
+	PATH_CONE_REJECTION,
+	WORLD_PITCH_REJECTION
+};
+
+enum struct CounterQuaternionRollMode {
+	UNIFORM,
+	WORLD_UP
+};
+
 enum struct MipmapFilterType {
 	BOX,
 	LANCZOS,
@@ -47,11 +76,184 @@ struct CPUConfig {
 
 	int    output_sample_index = INVALID;
 	String output_filename     = "render.ppm"_sv;
+	// Optional one-based sample from an evenly spaced camera_keyframes path.
+	// A negative index preserves the normal scene camera preset behavior.
+	int camera_keyframe_sample_index = -1;
+	int camera_keyframe_sample_count = 0;
+	// Optional one-based counter-camera view selected for an ordinary render.
+	// A negative value preserves the normal scene camera preset behavior.
+	int counter_camera_view_index = -1;
 
 	bool bvh_force_rebuild        = false;
 	bool enable_bvh_optimization  = false;
 	bool enable_block_compression = true;
 	bool enable_scene_update      = false;
+
+	// Reproducible camera-path experiments. Counter collection and FPS timing
+	// are deliberately independent: a normal FPS run does not allocate or
+	// update traversal counters.
+	// Master switch for the BVH2 -> BVH8 conversion/measurement experiment.
+	// When false, the renderer keeps and traces the BVH selected by bvh_type.
+	bool     enable_bvh2_to_bvh8_experiment = false;
+	bool     enable_bvh2_to_bvh4_experiment = false;
+	bool     enable_bvh_counter_collection = true;
+	// Optional persistent traversal-counter cache. Saving occurs after a normal
+	// BVH2 collection pass; loading skips that pass and reuses the exact counters
+	// for another collapse method or cost weight.
+	String   counter_cache_save_filename;
+	String   counter_cache_load_filename;
+	// Prefer counter_camera_views during pixel-counter collection when the
+	// manifest provides them. Disable this to collect and measure FPS on the
+	// same camera_keyframes path.
+	bool     use_dedicated_counter_camera_views = true;
+	// Keep the historical FPS path by default. Experiments can opt into timing
+	// the same dedicated counter-camera path used for counter collection.
+	bool     use_dedicated_fps_camera_views = false;
+	// Use the manifest's discrete enclosed_camera_views as fixed stations for
+	// counter collection and FPS quaternion validation. Stations are cycled;
+	// positions and rotations are never interpolated. This is opt-in so all
+	// historical camera_keyframes/counter_camera_views experiments are unchanged.
+	bool     use_enclosed_camera_views = false;
+	// Restrict enclosed-view counter collection to one station while leaving
+	// post-collapse FPS evaluation on every enclosed station. -1 preserves the
+	// historical round-robin collection over all enclosed_camera_views.
+	int      enclosed_counter_station_index = -1;
+	// Records the number of camera/path rays traced at every bounce while the
+	// source BVH2 is active. This is a measurement-only mode: it stops after
+	// collection and does not collapse to BVH8.
+	bool     enable_bounce_ray_count_dump = false;
+	bool     enable_experiment_fps_measurement = true;
+	// Bracket only MEASURING_FPS with the CUDA profiler API. Nsight Systems can
+	// use this range to exclude counter collection, collapse, upload and warmup.
+	bool     profile_fps_cuda_kernels = false;
+	bool     exit_after_experiment = false;
+	// Optional filename tag used to keep otherwise identical experiment rows
+	// from different camera/evaluation protocols in separate CSV files.
+	String   experiment_tag;
+	// Controls the BVH2 -> BVH8 experiment conversion performed after counter
+	// collection. These are kept in CPUConfig so a batch run can set them per
+	// process without editing source files.
+	bool     enable_counter_collapse = true;
+	bool     enable_wald_collapse = false;
+	WaldCollapseMetric wald_collapse_metric = WaldCollapseMetric::SURFACE_AREA;
+	// SUBTREE_SAH uses SAH only above this exclusive BVH2 depth. -1 uses it
+	// throughout the tree; zero therefore recovers the original SA metric.
+	int      wald_sah_max_depth = -1;
+	// PRIMITIVE_PENALTY score:
+	// SA * (1 + min(weight * log2(subtree primitive count), max penalty)).
+	float    wald_primitive_weight = 0.25f;
+	float    wald_primitive_max_penalty = 2.0f;
+	// FRONTIER_OVERLAP evaluates each prospective child frontier with
+	// alpha * sum(SA) + beta * sum(pairwise overlap SA), alpha = 1 - beta.
+	// beta is scaled by pow(local subtree primitives / scene primitives, power)
+	// so overlap receives more weight near the top of the tree.
+	float    wald_overlap_beta_max = 0.5f;
+	float    wald_overlap_beta_power = 1.0f;
+	// Relative weight of the measured traversal term. In additive mode zero
+	// recovers the surface-area collapse; one preserves the original blend.
+	float    counter_cost_lambda = 1.0f;
+	CounterCostMode counter_cost_mode = CounterCostMode::ADDITIVE;
+	// Optionally collect primary/path-ray and shadow-ray BVH visits separately,
+	// normalize each distribution by its local BVH root, then collapse with
+	// (primary_probability + shadow_counter_weight * shadow_probability) /
+	// (1 + shadow_counter_weight).
+	bool     separate_primary_shadow_counters = false;
+	float    shadow_counter_weight = 1.0f;
+	// Keep the earlier P + w*S experiment reproducible alongside the newer
+	// root-normalized probability mixture.
+	bool     normalize_primary_shadow_counters = true;
+	// Exclusive BVH2 depth limit for counter-guided collapse. -1 applies the
+	// counter at every depth; 0 reproduces the surface-area-only collapse.
+	int      counter_collapse_max_depth = -1;
+	// Preserve the original counter-collapse leaf cost by default. When false,
+	// a collapsed 2- or 3-primitive leaf is additionally charged per primitive.
+	bool     legacy_counter_primitive_cost = true;
+	// Gu et al. CBTC-RD: use visit-count ratio for sufficiently sampled
+	// children, otherwise fall back to the surface-area ratio. This is kept
+	// separate from the project's existing counter-aware heuristic.
+	bool     enable_gu_rdtc = false;
+	uint64_t gu_rdtc_threshold = 32ull;
+	// The collection pass and the timed render may intentionally use different
+	// path lengths.  This permits, for example, a primary-ray distribution to
+	// guide a full path-tracing measurement.
+	int      counter_collection_bounces = 1;
+	// When enabled, collection traces continue until counter_collection_bounces
+	// unless they miss or are absorbed by the scene.  The user's normal Russian
+	// roulette setting is restored before the post-conversion FPS pass.
+	bool     disable_russian_roulette_during_counter_collection = false;
+	// Replace camera rays with counter-only paths emitted from unique scene
+	// vertices into the cosine-weighted hemisphere around each vertex normal.
+	// These paths reuse traversal and BSDF sampling but never write render AOVs.
+	bool     enable_vertex_counter_rays = false;
+	int      counter_rays_per_vertex = 1;
+	// Generate NEE shadow rays for synthetic vertex paths independently of
+	// whether primary and shadow visit counters are stored separately.
+	// Synthetic vertex counter paths include NEE shadow-ray visits by default.
+	// Pass --vertex-counter-shadow-nee false only for an explicit path-only ablation.
+	bool     enable_vertex_counter_shadow_nee = true;
+	// Blend uniform unique-vertex sampling with representative world-space
+	// surface-area sampling while preserving the original total ray budget.
+	// 0 is the historical uniform mode; 1 is pure area-proportional sampling.
+	float    vertex_counter_area_weight = 0.0f;
+	// Attribute counter samples only to final closest-hit paths for regular
+	// rays and first blocking paths for shadow rays.
+	bool     enable_closest_hit_path_counter = false;
+	int      measurement_bounces = 10;
+	// Number of complete camera paths dispatched per pixel in one rendered
+	// frame. Each path uses an independent sample index.
+	int      rays_per_pixel_per_frame = 1;
+	// Zero preserves the historical camera-keyframe orientation. A positive
+	// value enables a globally generated set of uniformly distributed camera
+	// rotations and reuses all of them at every counter-path position.
+	int      counter_quaternions_per_position = 0;
+	// UNIFORM preserves the fixed-seed Shoemake sequence used by the existing
+	// experiments. WORLD_HORIZON_SINE samples directions around the world-space
+	// equator (+Y is the pole) with density proportional to sin(theta)^power.
+	CounterQuaternionDistribution counter_quaternion_distribution = CounterQuaternionDistribution::UNIFORM;
+	float    counter_quaternion_horizon_power = 1.0f;
+	// Mixture weight between uniform directions (0) and horizon-weighted
+	// directions (1). Roll remains uniform for both camera distributions.
+	float    counter_quaternion_horizon_mix = 1.0f;
+	// UNIFORM preserves the previous SO(3)/random-roll experiments. WORLD_UP
+	// keeps the sampled forward direction but removes camera roll.
+	CounterQuaternionRollMode counter_quaternion_roll_mode = CounterQuaternionRollMode::UNIFORM;
+	// PATH_CONE_REJECTION keeps only Shoemake-uniform quaternion candidates
+	// whose forward axis lies inside this local yaw/pitch window around the
+	// interpolated camera-keyframe forward axis. WORLD_PITCH_REJECTION instead
+	// treats pitch as absolute elevation from the world XZ plane and leaves yaw
+	// unrestricted. Camera and synthetic single-ray collection use separate
+	// ranges because a full camera frame covers its FOV.
+	float    counter_camera_valid_yaw_degrees = 180.0f;
+	float    counter_camera_valid_pitch_degrees = 90.0f;
+	float    counter_single_ray_valid_yaw_degrees = 180.0f;
+	float    counter_single_ray_valid_pitch_degrees = 90.0f;
+	// False renders one complete pixel frame for every position/quaternion pair.
+	// True emits exactly one counter-only path along the rotated camera forward
+	// direction for every pair, independently of resolution and SPP.
+	bool     counter_quaternion_single_ray = false;
+	// Zero preserves the historical FPS camera rotations. A positive value
+	// measures the same camera-keyframe positions once for each independently
+	// generated, globally fixed uniform rotation after a single BVH collapse.
+	int      fps_uniform_quaternion_count = 0;
+	CounterQuaternionDistribution fps_quaternion_distribution = CounterQuaternionDistribution::UNIFORM;
+	CounterQuaternionRollMode fps_quaternion_roll_mode = CounterQuaternionRollMode::UNIFORM;
+	float    fps_camera_valid_yaw_degrees = 180.0f;
+	float    fps_camera_valid_pitch_degrees = 90.0f;
+	uint64_t counter_collection_frames = 200ull;
+	uint64_t fps_warmup_frames = 10ull;
+	uint64_t fps_measurement_frames = 200ull;
+
+	uint64_t counter_collection_render_frames() const {
+		// Single-ray quaternion sampling batches every orientation at one path
+		// position into the same GPU dispatch. Full-frame sampling still renders
+		// one complete frame for every position/orientation pair.
+		if (counter_quaternion_single_ray && counter_quaternions_per_position > 0) {
+			return counter_collection_frames;
+		}
+		const uint64_t orientations = counter_quaternions_per_position > 0
+			? uint64_t(counter_quaternions_per_position) : 1ull;
+		return counter_collection_frames * orientations;
+	}
 
 	MipmapFilterType mipmap_filter = MipmapFilterType::BOX;
 
@@ -64,21 +266,6 @@ struct CPUConfig {
 
 	int bvh_optimizer_max_time        = 60000; // Time limit in milliseconds
 	int bvh_optimizer_max_num_batches = 1000;
-
-	// Runtime controls for BVH8RebuildRayDistribution. Keep these in CPUConfig
-	// so an external sweep can change them through command-line arguments
-	// without editing and recompiling the rebuild header.
-	bool  rebuild_merge_on                = true;
-	bool  rebuild_promotion_on            = true;
-	bool  rebuild_promotion_loop          = false;
-	bool  rebuild_merge_aabb_aware        = true;
-	bool  rebuild_promotion_aabb_aware    = true;
-	float rebuild_merge_threshold         = 0.25f;
-	float rebuild_max_counter_threshold   = 0.3f;
-	// Optional suffix appended to rebuild statistics CSV filenames. This keeps
-	// remeasurements separate from an earlier run with identical controls.
-	String rebuild_statistics_suffix;
-	bool  exit_after_rebuild_statistics   = false;
 };
 
 inline CPUConfig cpu_config = { };

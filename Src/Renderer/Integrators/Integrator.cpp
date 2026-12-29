@@ -1,7 +1,9 @@
 #include "Integrator.h"
 
-#include <filesystem>
-#include <string>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
 
 #include <GL/glew.h>
 
@@ -16,31 +18,75 @@
 
 namespace {
 
-String make_rebuild_control_tag(const BVH8RebuildRayDistribution& rebuilder) {
-	char buffer[256];
-	snprintf(buffer, sizeof(buffer), "%c-%c-%c-%c-%c-%.6g-%.6g%s%s",
-		rebuilder.mergeOn ? 'T' : 'F',
-		rebuilder.promotionOn ? 'T' : 'F',
-		rebuilder.promotionLoop ? 'T' : 'F',
-		rebuilder.mergeAABBAware ? 'T' : 'F',
-		rebuilder.promotionAABBAware ? 'T' : 'F',
-		rebuilder.mergeThreshold,
-		rebuilder.maxCounterThreshold,
-		cpu_config.rebuild_statistics_suffix.is_empty() ? "" : "-",
-		cpu_config.rebuild_statistics_suffix.c_str());
-	return String(buffer);
+constexpr uint32_t COUNTER_CACHE_VERSION = 1;
+constexpr uint32_t COUNTER_CACHE_FLAG_SEPARATE_SHADOW = 1u << 0;
+
+#pragma pack(push, 1)
+struct CounterCacheHeader {
+	char magic[8];
+	uint32_t version;
+	uint32_t flags;
+	uint64_t topology_hash;
+	uint64_t counter_hash;
+	uint64_t node_count;
+	uint64_t mesh_offset_count;
+	uint64_t counter_frames;
+	int32_t counter_bounces;
+	int32_t quaternions_per_position;
+	uint32_t quaternion_distribution;
+	uint32_t quaternion_roll_mode;
+	float camera_yaw_degrees;
+	float camera_pitch_degrees;
+	float single_ray_yaw_degrees;
+	float single_ray_pitch_degrees;
+	uint32_t single_ray;
+	uint32_t vertex_rays;
+	int32_t rays_per_vertex;
+	uint32_t closest_hit;
+	uint32_t russian_roulette_disabled;
+	int32_t framebuffer_width;
+	int32_t framebuffer_height;
+	int32_t rays_per_pixel;
+	uint32_t russian_roulette_enabled;
+	uint32_t next_event_estimation_enabled;
+};
+#pragma pack(pop)
+
+uint64_t hash_bytes(uint64_t hash, const void * data, size_t size) {
+	const uint8_t * bytes = static_cast<const uint8_t *>(data);
+	for (size_t i = 0; i < size; ++i) {
+		hash ^= uint64_t(bytes[i]);
+		hash *= 1099511628211ull;
+	}
+	return hash;
 }
 
-std::filesystem::path make_statistics_filename(const char* directory, const String& control_tag) {
-	std::string scene_name = "scene";
-	if (cpu_config.scene_filenames.size() != 0) {
-		const std::filesystem::path scene_path(cpu_config.scene_filenames[0].data());
-		const std::string stem = scene_path.stem().string();
-		if (!stem.empty()) scene_name = stem;
-	}
+template<typename T>
+uint64_t hash_value(uint64_t hash, const T & value) {
+	return hash_bytes(hash, &value, sizeof(value));
+}
 
-	return std::filesystem::path("statistics") / directory /
-		(scene_name + "_" + std::string(control_tag.data(), control_tag.size()) + ".csv");
+uint64_t hash_bvh2(uint64_t hash, const BVH2 & bvh, size_t node_count) {
+	hash = hash_value(hash, node_count);
+	for (size_t i = 0; i < node_count; ++i) {
+		const BVHNode2 & node = bvh.nodes[i];
+		hash = hash_value(hash, node.aabb.min.x);
+		hash = hash_value(hash, node.aabb.min.y);
+		hash = hash_value(hash, node.aabb.min.z);
+		hash = hash_value(hash, node.aabb.max.x);
+		hash = hash_value(hash, node.aabb.max.y);
+		hash = hash_value(hash, node.aabb.max.z);
+		hash = hash_value(hash, node.left);
+		const uint32_t count = node.count;
+		const uint32_t axis = node.axis;
+		hash = hash_value(hash, count);
+		hash = hash_value(hash, axis);
+	}
+	hash = hash_value(hash, bvh.indices.size());
+	if (bvh.indices.size() > 0) {
+		hash = hash_bytes(hash, bvh.indices.data(), sizeof(int) * bvh.indices.size());
+	}
+	return hash;
 }
 
 }
@@ -198,10 +244,16 @@ void Integrator::init_materials() {
 	ptr_material_types = CUDAMemory::malloc<Material::Type>(scene.asset_manager.materials.size());
 	ptr_materials      = CUDAMemory::malloc<CUDAMaterial>  (scene.asset_manager.materials.size());
 	ptr_material_emissive_texture_ids = CUDAMemory::malloc<int>(scene.asset_manager.materials.size());
+	ptr_material_emissive_texture_is_srgb = CUDAMemory::malloc<int>(scene.asset_manager.materials.size());
+	ptr_material_normal_texture_ids = CUDAMemory::malloc<int>(scene.asset_manager.materials.size());
+	ptr_material_occlusion_texture_ids = CUDAMemory::malloc<int>(scene.asset_manager.materials.size());
 	ptr_material_emissions = CUDAMemory::malloc<Vector4>(scene.asset_manager.materials.size());
 	cuda_module.get_global("material_types").set_value(ptr_material_types);
 	cuda_module.get_global("materials")     .set_value(ptr_materials);
 	cuda_module.get_global("material_emissive_texture_ids").set_value(ptr_material_emissive_texture_ids);
+	cuda_module.get_global("material_emissive_texture_is_srgb").set_value(ptr_material_emissive_texture_is_srgb);
+	cuda_module.get_global("material_normal_texture_ids").set_value(ptr_material_normal_texture_ids);
+	cuda_module.get_global("material_occlusion_texture_ids").set_value(ptr_material_occlusion_texture_ids);
 	cuda_module.get_global("material_emissions").set_value(ptr_material_emissions);
 
 	scene.asset_manager.wait_until_loaded();
@@ -288,8 +340,7 @@ void Integrator::init_geometry() {
 	mesh_data_bvh_offsets     .resize(mesh_data_count);
 	mesh_data_triangle_offsets.resize(mesh_data_count);
 
-	mesh_data_index_offsets.clear();
-	mesh_data_index_offsets.resize(mesh_data_count);
+	Array<int> mesh_data_index_offsets(mesh_data_count);
 
 	size_t aggregated_bvh_node_count = 2 * scene.meshes.size(); // Reserve 2 times Mesh count for TLAS
 	size_t aggregated_triangle_count = 0;
@@ -397,6 +448,14 @@ void Integrator::init_geometry() {
 			ptr_bvh_nodes_2 = CUDAMemory::malloc<BVHNode2>(aggregated_bvh_nodes);
 			cuda_module.get_global("bvh2_nodes").set_value(ptr_bvh_nodes_2);
 
+			// This is only needed by the optional closest-hit counter.  The map
+			// remains in aggregated-node coordinates, while each BVH itself keeps
+			// its normal local child indices on the CPU.
+			if (counter_mode && cpu_config.enable_closest_hit_path_counter) {
+				ptr_bvh2_parent_indices = CUDAMemory::malloc<int>(aggregated_bvh_node_count);
+				cuda_module.get_global("bvh2_parent_indices").set_value(ptr_bvh2_parent_indices);
+			}
+
 			tlas           = make_owned<BVH2>(PinnedAllocator::instance());
 			tlas_converter = make_owned<BVH2Converter>(static_cast<BVH2 &>(*tlas.get()), tlas_raw);
 			break;
@@ -469,22 +528,30 @@ void Integrator::init_geometry() {
 		}
 	}
 
+	bvh_counter_count = aggregated_bvh_node_count;
+	triangle_counter_count = aggregated_index_count;
+	mesh_counter_count = scene.meshes.size();
+
 	//jichan add
 	//set bvh node counters
 	if (counter_mode) {
 		ptr_bvh_counter = CUDAMemory::malloc<uint64_t>(aggregated_bvh_node_count);
+		if (cpu_config.separate_primary_shadow_counters) {
+			ptr_bvh_counter_shadow = CUDAMemory::malloc<uint64_t>(aggregated_bvh_node_count);
+		}
 		ptr_triangle_counter = CUDAMemory::malloc<uint64_t>(aggregated_index_count);
 		ptr_mesh_counter = CUDAMemory::malloc<uint64_t>(scene.meshes.size());
 
-		bvh_counter_count = aggregated_bvh_node_count;
-		triangle_counter_count = aggregated_index_count;
-		mesh_counter_count = scene.meshes.size();
-
 		cuda_module.get_global("bvh_counter").set_value(ptr_bvh_counter);
+		cuda_module.get_global("bvh_counter_shadow").set_value(
+			cpu_config.separate_primary_shadow_counters ? ptr_bvh_counter_shadow : ptr_bvh_counter);
 		cuda_module.get_global("triangle_counter").set_value(ptr_triangle_counter);
 		cuda_module.get_global("mesh_counter").set_value(ptr_mesh_counter);
 
 		CUDAMemory::memset_async(ptr_bvh_counter, 0, aggregated_bvh_node_count, memory_stream);
+		if (cpu_config.separate_primary_shadow_counters) {
+			CUDAMemory::memset_async(ptr_bvh_counter_shadow, 0, aggregated_bvh_node_count, memory_stream);
+		}
 		CUDAMemory::memset_async(ptr_triangle_counter, 0, aggregated_index_count, memory_stream);
 		CUDAMemory::memset_async(ptr_mesh_counter, 0, scene.meshes.size(), memory_stream);
 	}
@@ -492,6 +559,10 @@ void Integrator::init_geometry() {
 	ptr_counter_mode = CUDAMemory::malloc<bool>(1);
 	cuda_module.get_global("counter_mode").set_value(ptr_counter_mode);
 	CUDAMemory::memset_async(ptr_counter_mode, counter_mode, 1, memory_stream);
+	ptr_closest_hit_path_counter_mode = CUDAMemory::malloc<bool>(1);
+	cuda_module.get_global("closest_hit_path_counter_mode").set_value(ptr_closest_hit_path_counter_mode);
+	CUDAMemory::memset_async(ptr_closest_hit_path_counter_mode,
+		counter_mode && cpu_config.enable_closest_hit_path_counter, 1, memory_stream);
 }
 
 void Integrator::init_sky() {
@@ -526,6 +597,9 @@ void Integrator::free_materials() {
 	CUDAMemory::free(ptr_material_types);
 	CUDAMemory::free(ptr_materials);
 	CUDAMemory::free(ptr_material_emissive_texture_ids);
+	CUDAMemory::free(ptr_material_emissive_texture_is_srgb);
+	CUDAMemory::free(ptr_material_normal_texture_ids);
+	CUDAMemory::free(ptr_material_occlusion_texture_ids);
 	CUDAMemory::free(ptr_material_emissions);
 
 	CUDAMemory::free(ptr_media);
@@ -566,158 +640,13 @@ void Integrator::free_geometry() {
 		case BVHType::BVH8: CUDAMemory::free(ptr_bvh_nodes_8); break;
 	}
 	CUDAMemory::free(ptr_bvh_counter); //jichan add
+	if (ptr_bvh_counter_shadow.ptr) CUDAMemory::free(ptr_bvh_counter_shadow);
 	CUDAMemory::free(ptr_triangle_counter);
 	CUDAMemory::free(ptr_mesh_counter);
+	if (ptr_bvh2_parent_indices.ptr) CUDAMemory::free(ptr_bvh2_parent_indices);
+	CUDAMemory::free(ptr_closest_hit_path_counter_mode);
 	CUDAMemory::free(ptr_triangles);
 	CUDAMemory::free(ptr_triangle_material_ids);
-}
-
-void Integrator::clear_counter_buffers() {
-	ASSERT(ptr_bvh_counter.ptr);
-	ASSERT(ptr_triangle_counter.ptr);
-	ASSERT(ptr_mesh_counter.ptr);
-
-	CUDAMemory::memset_async(ptr_bvh_counter, 0, bvh_counter_count, memory_stream);
-	CUDAMemory::memset_async(ptr_triangle_counter, 0, triangle_counter_count, memory_stream);
-	CUDAMemory::memset_async(ptr_mesh_counter, 0, mesh_counter_count, memory_stream);
-}
-
-void Integrator::resize_bvh_counter_buffer(size_t node_count) {
-	ASSERT(node_count != 0);
-
-	if (ptr_bvh_counter.ptr) CUDAMemory::free(ptr_bvh_counter);
-	ptr_bvh_counter = CUDAMemory::malloc<uint64_t>(node_count);
-	bvh_counter_count = node_count;
-
-	cuda_module.get_global("bvh_counter").set_value(ptr_bvh_counter);
-	clear_counter_buffers();
-}
-
-void Integrator::begin_counter_collection() {
-	clear_counter_buffers();
-	bvh_counter_dumped = 0;
-	counter_mode = true;
-	CUDAMemory::memset_async(ptr_counter_mode, counter_mode, 1, memory_stream);
-}
-
-void Integrator::capture_counter_totals() {
-	// Traversal runs on the default stream, whereas counter-buffer maintenance
-	// uses memory_stream. Both must finish before the host copies begin.
-	CUDACALL(cuStreamSynchronize(nullptr));
-	CUDACALL(cuStreamSynchronize(memory_stream));
-
-	Array<uint64_t> host_node_counters(bvh_counter_count);
-	Array<uint64_t> host_triangle_counters(triangle_counter_count);
-	Array<uint64_t> host_mesh_counters(mesh_counter_count);
-
-	CUDAMemory::memcpy(host_node_counters.data(), ptr_bvh_counter, bvh_counter_count);
-	CUDAMemory::memcpy(host_triangle_counters.data(), ptr_triangle_counter, triangle_counter_count);
-	CUDAMemory::memcpy(host_mesh_counters.data(), ptr_mesh_counter, mesh_counter_count);
-
-	CounterTotals totals;
-	for (uint64_t count : host_node_counters) totals.node_visits += count;
-	for (uint64_t count : host_triangle_counters) totals.triangle_tests += count;
-	for (uint64_t count : host_mesh_counters) totals.mesh_visits += count;
-
-	counter_totals.push_back(totals);
-	const CounterTotals& baseline = counter_totals[0];
-	const double node_ratio = baseline.node_visits ? double(totals.node_visits) / double(baseline.node_visits) : NAN;
-	const double triangle_ratio = baseline.triangle_tests ? double(totals.triangle_tests) / double(baseline.triangle_tests) : NAN;
-	const double mesh_ratio = baseline.mesh_visits ? double(totals.mesh_visits) / double(baseline.mesh_visits) : NAN;
-
-	printf("Counter totals generation %u: nodes=%llu (%.6f), triangles=%llu (%.6f), meshes=%llu (%.6f)\n",
-		rebuild_generation,
-		static_cast<unsigned long long>(totals.node_visits), node_ratio,
-		static_cast<unsigned long long>(totals.triangle_tests), triangle_ratio,
-		static_cast<unsigned long long>(totals.mesh_visits), mesh_ratio);
-}
-
-void Integrator::record_rebuild_metadata(uint32_t iteration, bool is_tlas, int bvh_index, const BVH8RebuildRayDistribution& rebuilder) {
-	if (rebuild_control_tag.is_empty()) {
-		rebuild_control_tag = make_rebuild_control_tag(rebuilder);
-	}
-
-	RebuildMetadataRecord record;
-	record.iteration = iteration;
-	record.is_tlas = is_tlas;
-	record.bvh_index = bvh_index;
-	record.metadata = rebuilder.get_metadata();
-	rebuild_metadata_records.push_back(record);
-}
-
-void Integrator::record_rebuild_fps(uint32_t iteration, float fps) {
-	rebuild_fps.resize_if_smaller(size_t(iteration) + 1);
-	rebuild_fps[iteration] = fps;
-}
-
-void Integrator::write_rebuild_statistics() const {
-	if (rebuild_control_tag.is_empty()) return;
-
-	const std::filesystem::path fps_filename = make_statistics_filename("fps", rebuild_control_tag);
-	// Keep the existing output directory spelling for compatibility with the
-	// experiment scripts and previously requested CSV layout.
-	const std::filesystem::path metadata_filename = make_statistics_filename("meatadata", rebuild_control_tag);
-	std::error_code error;
-	std::filesystem::create_directories(fps_filename.parent_path(), error);
-	if (error) {
-		printf("Failed to create statistics directory: %s\n", error.message().c_str());
-		return;
-	}
-	error.clear();
-	std::filesystem::create_directories(metadata_filename.parent_path(), error);
-	if (error) {
-		printf("Failed to create statistics directory: %s\n", error.message().c_str());
-		return;
-	}
-
-	FILE* fps_file = nullptr;
-	fopen_s(&fps_file, fps_filename.string().c_str(), "wb");
-	if (!fps_file) {
-		printf("Failed to write FPS statistics: %s\n", fps_filename.string().c_str());
-		return;
-	}
-	fprintf(fps_file, "iteration,fps\n");
-	for (size_t iteration = 0; iteration < rebuild_fps.size(); ++iteration) {
-		fprintf(fps_file, "%zu,%.9g\n", iteration, rebuild_fps[iteration]);
-	}
-	fclose(fps_file);
-
-	FILE* metadata_file = nullptr;
-	fopen_s(&metadata_file, metadata_filename.string().c_str(), "wb");
-	if (!metadata_file) {
-		printf("Failed to write rebuild metadata: %s\n", metadata_filename.string().c_str());
-		return;
-	}
-	fprintf(metadata_file,
-		"iteration,bvh_type,bvh_index,old_node_count,new_node_count,"
-		"promotion_count,promotion_heuristic_avg,promotion_heuristic_min,promotion_heuristic_max,"
-		"promotion_ray_share_avg,promotion_ray_share_min,promotion_ray_share_max,"
-		"promotion_remain_sa_avg,promotion_remain_sa_min,promotion_remain_sa_max,"
-		"merge_count,merge_heuristic_avg,merge_heuristic_min,merge_heuristic_max,"
-		"merge_ray_share_avg,merge_ray_share_min,merge_ray_share_max,"
-		"merge_after_sa_avg,merge_after_sa_min,merge_after_sa_max\n");
-	for (const RebuildMetadataRecord& record : rebuild_metadata_records) {
-		const BVH8RebuildMetadata& metadata = record.metadata;
-		fprintf(metadata_file,
-			"%u,%s,%d,%llu,%llu,%llu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,"
-			"%llu,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
-			record.iteration,
-			record.is_tlas ? "TLAS" : "BLAS",
-			record.bvh_index,
-			static_cast<unsigned long long>(metadata.old_node_count),
-			static_cast<unsigned long long>(metadata.new_node_count),
-			static_cast<unsigned long long>(metadata.promotion_count),
-			metadata.promotion_heuristic_avg, metadata.promotion_heuristic_min, metadata.promotion_heuristic_max,
-			metadata.promotion_ray_share_avg, metadata.promotion_ray_share_min, metadata.promotion_ray_share_max,
-			metadata.promotion_remain_sa_avg, metadata.promotion_remain_sa_min, metadata.promotion_remain_sa_max,
-			static_cast<unsigned long long>(metadata.merge_count),
-			metadata.merge_heuristic_avg, metadata.merge_heuristic_min, metadata.merge_heuristic_max,
-			metadata.merge_ray_share_avg, metadata.merge_ray_share_min, metadata.merge_ray_share_max,
-			metadata.merge_after_sa_avg, metadata.merge_after_sa_min, metadata.merge_after_sa_max);
-	}
-	fclose(metadata_file);
-
-	printf("Wrote rebuild statistics: %s and %s\n", fps_filename.string().c_str(), metadata_filename.string().c_str());
 }
 
 void Integrator::free_sky() {
@@ -739,10 +668,10 @@ void Integrator::free_aovs() {
 	}
 }
 
-void Integrator::aovs_clear_to_zero() {
+void Integrator::aovs_clear_to_zero(CUstream stream) {
 	for (size_t i = 0; i < size_t(AOVType::COUNT); i++) {
 		if (aov_is_enabled(AOVType(i))) {
-			CUDAMemory::memset_async(aovs[i].framebuffer, 0, screen_pitch * screen_height, memory_stream);
+			CUDAMemory::memset_async(aovs[i].framebuffer, 0, screen_pitch * screen_height, stream);
 		}
 	}
 }
@@ -764,6 +693,7 @@ bool Integrator::aov_render_gui_checkbox(AOVType aov_type, const char * aov_name
 void Integrator::build_tlas() {
 	tlas_builder->build(scene.meshes);
 	tlas_converter->convert();
+	update_bvh2_parent_indices();
 
 	switch (cpu_config.bvh_type) {
 		case BVHType::BVH:
@@ -794,6 +724,64 @@ void Integrator::build_tlas() {
 	CUDAMemory::memcpy_async(ptr_mesh_transforms_prev,   pinned_mesh_transforms_prev,  scene.meshes.size(), memory_stream);
 }
 
+void Integrator::update_bvh2_parent_indices() {
+	if (!ptr_bvh2_parent_indices.ptr) return;
+
+	Array<int> parent_indices(bvh_counter_count);
+	for (size_t i = 0; i < parent_indices.size(); i++) {
+		parent_indices[i] = INVALID;
+	}
+
+	auto add_bvh_parents = [&parent_indices](const Array<BVHNode2> & nodes, size_t base_index) {
+		for (size_t node_index = 0; node_index < nodes.size(); node_index++) {
+			// Every BVH2 reserves index 1 as a dummy node.  It is not part of
+			// the tree: interpreting its zero-initialized left field as a child
+			// link creates parent[base] = base + 1 and parent[base + 1] = base + 1.
+			if (node_index == 1) continue;
+
+			const BVHNode2 & node = nodes[node_index];
+			if (node.is_leaf()) continue;
+
+			ASSERT(node.left >= 2);
+			const size_t left_child = base_index + static_cast<size_t>(node.left);
+			ASSERT(left_child + 1 < parent_indices.size());
+			parent_indices[left_child]     = static_cast<int>(base_index + node_index);
+			parent_indices[left_child + 1] = static_cast<int>(base_index + node_index);
+		}
+	};
+
+	auto validate_parent_chains = [&parent_indices](const Array<BVHNode2> & nodes, size_t base_index) {
+		for (size_t node_index = 0; node_index < nodes.size(); node_index++) {
+			if (node_index == 1) continue;
+
+			int current = static_cast<int>(base_index + node_index);
+			size_t steps = 0;
+			while (current != INVALID) {
+				ASSERT(current >= static_cast<int>(base_index));
+				ASSERT(current < static_cast<int>(base_index + nodes.size()));
+				ASSERT(steps++ < nodes.size());
+				current = parent_indices[current];
+			}
+		}
+	};
+
+	const BVH2 & current_tlas = *static_cast<BVH2 *>(tlas.get());
+	add_bvh_parents(current_tlas.nodes, 0);
+	validate_parent_chains(current_tlas.nodes, 0);
+
+	for (size_t mesh_data_index = 0; mesh_data_index < scene.asset_manager.mesh_datas.size(); mesh_data_index++) {
+		const BVH2 & blas = *static_cast<BVH2 *>(scene.asset_manager.mesh_datas[mesh_data_index].bvh.get());
+		add_bvh_parents(blas.nodes, mesh_data_bvh_offsets[mesh_data_index]);
+		validate_parent_chains(blas.nodes, mesh_data_bvh_offsets[mesh_data_index]);
+	}
+
+	// parent_indices is local to this function. It must be copied before it is
+	// destroyed; an asynchronous transfer could leave corrupted parent links on
+	// the GPU and make the device-side parent walk fail to terminate.
+	CUDAMemory::memcpy(ptr_bvh2_parent_indices, parent_indices.data(), parent_indices.size());
+	cuda_module.get_global("bvh2_parent_index_count").set_value(static_cast<int>(parent_indices.size()));
+}
+
 void Integrator::update(float delta, Allocator * frame_allocator) {
 	if (invalidated_gpu_config && gpu_config.enable_svgf && scene.camera.aperture_radius > 0.0f) {
 		IO::print("WARNING: SVGF and DoF cannot simultaneously be enabled!\n"_sv);
@@ -814,14 +802,126 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 		build_tlas();
 	}
 	
-	if (rebuildingState == collectingCounter ||
-		rebuildingState == collectingRebuiltCounter) {
-		invalidated_camera |= scene.set_camera_keyframe_sample(bvh_counter_dumped, counter_limit);
-	}
-	else if ((rebuildingState == previousBVHFps ||
-		rebuildingState == rebuildBVHFps) &&
-		measuringFrame < counter_limit) {
-		invalidated_camera |= scene.set_camera_keyframe_sample(measuringFrame, counter_limit);
+	// Keep counter collection and FPS measurement on independently indexed
+	// camera paths. In particular, the counter frame index is never reused for
+	// the timed run.
+	switch (experiment_state) {
+		case ExperimentState::PREPARING_WIDE_BVH:
+			break;
+		case ExperimentState::COLLECTING_COUNTERS:
+			// Camera counter rays use a dedicated interpolated view path when the manifest
+			// provides them, and otherwise fall back to the validation path. Vertex
+			// counter rays do not consume the camera, and updating it here would
+			// reset the renderer sample index every counter frame.
+			if (!cpu_config.enable_vertex_counter_rays) {
+				if (cpu_config.counter_quaternions_per_position > 0) {
+					if (bvh_counter_dumped == 0) {
+						IO::print("Quaternion counter sampling ({}): {} path positions x {} accepted directions = {} counter paths in {} GPU dispatch rounds.\n"_sv,
+							cpu_config.counter_quaternion_single_ray ? "single forward ray" : "full pixel frame",
+							cpu_config.counter_collection_frames,
+							cpu_config.counter_quaternions_per_position,
+							cpu_config.counter_collection_frames * uint64_t(cpu_config.counter_quaternions_per_position),
+							cpu_config.counter_collection_render_frames());
+						if (cpu_config.use_enclosed_camera_views && cpu_config.enclosed_counter_station_index >= 0) {
+							IO::print("Counter training is restricted to enclosed station S{}; FPS evaluation remains on every enclosed station.\n"_sv,
+								cpu_config.enclosed_counter_station_index);
+						}
+					}
+					const uint64_t counter_sample_index = cpu_config.counter_quaternion_single_ray
+						? bvh_counter_dumped * uint64_t(cpu_config.counter_quaternions_per_position)
+						: bvh_counter_dumped;
+					invalidated_camera |= scene.set_uniform_quaternion_counter_sample(
+						counter_sample_index,
+						cpu_config.counter_collection_frames,
+						uint64_t(cpu_config.counter_quaternions_per_position),
+						cpu_config.counter_quaternion_distribution,
+						cpu_config.counter_quaternion_horizon_power,
+						cpu_config.counter_quaternion_horizon_mix,
+						cpu_config.counter_quaternion_roll_mode,
+						cpu_config.counter_quaternion_single_ray
+							? cpu_config.counter_single_ray_valid_yaw_degrees
+							: cpu_config.counter_camera_valid_yaw_degrees,
+						cpu_config.counter_quaternion_single_ray
+							? cpu_config.counter_single_ray_valid_pitch_degrees
+							: cpu_config.counter_camera_valid_pitch_degrees,
+					cpu_config.use_enclosed_camera_views,
+					cpu_config.enclosed_counter_station_index);
+				} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
+					if (bvh_counter_dumped == 0) {
+						if (cpu_config.enclosed_counter_station_index >= 0) {
+							IO::print("Using only enclosed counter station S{} without interpolation; FPS still evaluates every station.\n"_sv,
+								cpu_config.enclosed_counter_station_index);
+						} else {
+							IO::print("Using {} fixed enclosed counter stations without interpolation.\n"_sv,
+								scene.enclosed_camera_views.size());
+						}
+					}
+					invalidated_camera |= scene.set_enclosed_counter_camera_sample(
+						bvh_counter_dumped, cpu_config.enclosed_counter_station_index);
+				} else if (cpu_config.use_dedicated_counter_camera_views && scene.counter_camera_views.size() > 0) {
+					invalidated_camera |= scene.set_counter_camera_sample(
+						bvh_counter_dumped, cpu_config.counter_collection_frames);
+				} else {
+					if (bvh_counter_dumped == 0) {
+						if (cpu_config.use_dedicated_counter_camera_views) {
+							IO::print("No dedicated counter camera views; using the existing camera keyframe path.\n"_sv);
+						} else {
+							IO::print("Dedicated counter camera views disabled; using the existing camera keyframe path.\n"_sv);
+						}
+					}
+					invalidated_camera |= scene.set_camera_keyframe_sample(
+						bvh_counter_dumped, cpu_config.counter_collection_frames);
+				}
+			}
+			break;
+		case ExperimentState::WARMING_UP_FPS:
+			// Warm up with a fixed camera, then restart the measured path at 0.
+			if (cpu_config.fps_uniform_quaternion_count > 0) {
+				invalidated_camera |= scene.set_uniform_quaternion_fps_sample(
+					fps_rotation_index,
+					cpu_config.use_enclosed_camera_views ? fps_station_index : 0,
+					cpu_config.fps_measurement_frames,
+					uint64_t(cpu_config.fps_uniform_quaternion_count),
+					cpu_config.fps_quaternion_distribution,
+					cpu_config.fps_quaternion_roll_mode,
+					cpu_config.fps_camera_valid_yaw_degrees,
+					cpu_config.fps_camera_valid_pitch_degrees,
+					cpu_config.use_enclosed_camera_views,
+					cpu_config.use_dedicated_fps_camera_views);
+			} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
+				invalidated_camera |= scene.set_enclosed_camera_sample(0);
+			} else if (cpu_config.use_dedicated_fps_camera_views && scene.counter_camera_views.size() > 0) {
+				invalidated_camera |= scene.set_counter_camera_sample(0, cpu_config.fps_measurement_frames);
+			} else {
+				invalidated_camera |= scene.set_camera_keyframe_sample(0, cpu_config.fps_measurement_frames);
+			}
+			break;
+		case ExperimentState::MEASURING_FPS:
+			if (cpu_config.fps_uniform_quaternion_count > 0) {
+				invalidated_camera |= scene.set_uniform_quaternion_fps_sample(
+					fps_rotation_index,
+					cpu_config.use_enclosed_camera_views ? fps_station_index : measuringFrame,
+					cpu_config.fps_measurement_frames,
+					uint64_t(cpu_config.fps_uniform_quaternion_count),
+					cpu_config.fps_quaternion_distribution,
+					cpu_config.fps_quaternion_roll_mode,
+					cpu_config.fps_camera_valid_yaw_degrees,
+					cpu_config.fps_camera_valid_pitch_degrees,
+					cpu_config.use_enclosed_camera_views,
+					cpu_config.use_dedicated_fps_camera_views);
+			} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
+				invalidated_camera |= scene.set_enclosed_camera_sample(measuringFrame);
+			} else if (cpu_config.use_dedicated_fps_camera_views && scene.counter_camera_views.size() > 0) {
+				invalidated_camera |= scene.set_counter_camera_sample(
+					measuringFrame, cpu_config.fps_measurement_frames);
+			} else {
+				invalidated_camera |= scene.set_camera_keyframe_sample(
+					measuringFrame, cpu_config.fps_measurement_frames);
+			}
+			break;
+		case ExperimentState::IDLE:
+		case ExperimentState::FINISHED:
+			break;
 	}
 		
 	scene.camera.update(delta);
@@ -902,78 +1002,450 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 
 }
 
-void Integrator::rebuild_bvh8_from_counters() {
-	const uint32_t next_rebuild_iteration = rebuild_generation + 1;
-
-	//get counters
-	Array<uint64_t> host_counters(bvh_counter_count);
-	CUDAMemory::memcpy<uint64_t>(host_counters.data(), ptr_bvh_counter, bvh_counter_count);
-
-	Array<uint64_t> host_triangle_counters(triangle_counter_count);
-	CUDAMemory::memcpy<uint64_t>(host_triangle_counters.data(), ptr_triangle_counter, triangle_counter_count);
-
-	Array<uint64_t> host_mesh_counters(mesh_counter_count);
-	CUDAMemory::memcpy<uint64_t>(host_mesh_counters.data(), ptr_mesh_counter, mesh_counter_count);
-	
-	//rebuild tlas
-	const BVH8& oldTlas = *static_cast<const BVH8*>(tlas.get());
-	OwnPtr<BVH8> newTlas = make_owned<BVH8>(PinnedAllocator::instance());
-	BVH8RebuildRayDistribution rebuilder(oldTlas, host_counters, host_mesh_counters, *newTlas.get(), 0, 0, true,
-		cpu_config.rebuild_merge_on, cpu_config.rebuild_promotion_on, cpu_config.rebuild_promotion_loop,
-		cpu_config.rebuild_merge_aabb_aware, cpu_config.rebuild_promotion_aabb_aware,
-		cpu_config.rebuild_merge_threshold, cpu_config.rebuild_max_counter_threshold);
-	{
-		ScopeTimer timer("TLAS rebuild time"_sv);
-		rebuilder.rebuild();
-		rebuilder.serialize();
-		rebuilder.printMetadata();
-		record_rebuild_metadata(next_rebuild_iteration, true, INVALID, rebuilder);
+uint64_t Integrator::counter_cache_topology_hash() const {
+	uint64_t hash = 1469598103934665603ull;
+	const size_t tlas_node_count = scene.meshes.size() > 0 ? scene.meshes.size() * 2 - 1 : 0;
+	hash = hash_bvh2(hash, tlas_raw, Math::min(tlas_node_count, tlas_raw.nodes.size()));
+	hash = hash_value(hash, scene.asset_manager.mesh_datas.size());
+	for (size_t i = 0; i < scene.asset_manager.mesh_datas.size(); ++i) {
+		const BVH * source = scene.asset_manager.mesh_datas[i].bvh.get();
+		if (source_bvh_type != BVHType::BVH && source_bvh_type != BVHType::SBVH) {
+			IO::print("Counter caches require a BVH2 source (SAH or SBVH).\n"_sv);
+			IO::exit(1);
+		}
+		const BVH2 & bvh = *static_cast<const BVH2 *>(source);
+		hash = hash_value(hash, mesh_data_bvh_offsets[i]);
+		hash = hash_bvh2(hash, bvh, bvh.nodes.size());
 	}
-	tlas = std::move(newTlas);
+	return hash;
+}
 
-	//rebuild blases
-	{
-		ScopeTimer timer("BLAS rebuild time"_sv);
-		uint64_t totalPromotionCount = 0;
-		uint64_t totlaMergeCount = 0;
-		for (int i = 0; i < scene.asset_manager.mesh_datas.size(); i++) {
-			MeshData& meshData = scene.asset_manager.mesh_datas[i];
+void Integrator::save_counter_cache() const {
+	if (cpu_config.counter_cache_save_filename.is_empty()) return;
+	if (bvh_counter_results.size() != bvh_counter_count) {
+		IO::print("Cannot save counter cache: expected {} BVH counters, got {}.\n"_sv,
+			bvh_counter_count, bvh_counter_results.size());
+		IO::exit(1);
+	}
+	if (cpu_config.separate_primary_shadow_counters &&
+		bvh_counter_shadow_results.size() != bvh_counter_count) {
+		IO::print("Cannot save counter cache: shadow-counter array is incomplete.\n"_sv);
+		IO::exit(1);
+	}
 
-			const BVH8& oldBlas = *static_cast<const BVH8*>(meshData.bvh.get());
-			OwnPtr<BVH8> newBlas = make_owned<BVH8>();
-			//의미상 triangle offset 대신 gpu packed triangle offset인 init_geometry에서 사용한 mesh_data_index_offset을 쓰는게 맞다고 함
-			BVH8RebuildRayDistribution rebuilder(oldBlas, host_counters, host_triangle_counters, *newBlas.get(), mesh_data_bvh_offsets[i], mesh_data_index_offsets[i], false,
-				cpu_config.rebuild_merge_on, cpu_config.rebuild_promotion_on, cpu_config.rebuild_promotion_loop,
-				cpu_config.rebuild_merge_aabb_aware, cpu_config.rebuild_promotion_aabb_aware,
-				cpu_config.rebuild_merge_threshold, cpu_config.rebuild_max_counter_threshold);
+	CounterCacheHeader header = { };
+	memcpy(header.magic, "BVHCNT01", 8);
+	header.version = COUNTER_CACHE_VERSION;
+	header.flags = cpu_config.separate_primary_shadow_counters
+		? COUNTER_CACHE_FLAG_SEPARATE_SHADOW : 0u;
+	header.topology_hash = counter_cache_topology_hash();
+	header.node_count = bvh_counter_count;
+	header.mesh_offset_count = mesh_data_bvh_offsets.size();
+	header.counter_frames = cpu_config.counter_collection_frames;
+	header.counter_bounces = cpu_config.counter_collection_bounces;
+	header.quaternions_per_position = cpu_config.counter_quaternions_per_position;
+	header.quaternion_distribution = uint32_t(cpu_config.counter_quaternion_distribution);
+	header.quaternion_roll_mode = uint32_t(cpu_config.counter_quaternion_roll_mode);
+	header.camera_yaw_degrees = cpu_config.counter_camera_valid_yaw_degrees;
+	header.camera_pitch_degrees = cpu_config.counter_camera_valid_pitch_degrees;
+	header.single_ray_yaw_degrees = cpu_config.counter_single_ray_valid_yaw_degrees;
+	header.single_ray_pitch_degrees = cpu_config.counter_single_ray_valid_pitch_degrees;
+	header.single_ray = cpu_config.counter_quaternion_single_ray;
+	header.vertex_rays = cpu_config.enable_vertex_counter_rays;
+	header.rays_per_vertex = cpu_config.counter_rays_per_vertex;
+	header.closest_hit = cpu_config.enable_closest_hit_path_counter;
+	header.russian_roulette_disabled = cpu_config.disable_russian_roulette_during_counter_collection;
+	header.framebuffer_width = cpu_config.initial_width;
+	header.framebuffer_height = cpu_config.initial_height;
+	header.rays_per_pixel = cpu_config.rays_per_pixel_per_frame;
+	header.russian_roulette_enabled = gpu_config.enable_russian_roulette;
+	header.next_event_estimation_enabled = gpu_config.enable_next_event_estimation;
 
-			rebuilder.rebuild();
-			rebuilder.serialize();
-			rebuilder.printMetadata();
-			record_rebuild_metadata(next_rebuild_iteration, false, i, rebuilder);
-			const BVH8& newBlasObject = static_cast<const BVH8>(*newBlas.get());
-			meshData.bvh = std::move(newBlas);
-			totalPromotionCount += rebuilder.promotionCount;
-			totlaMergeCount += rebuilder.mergeCount;
+	uint64_t counter_hash = 1469598103934665603ull;
+	counter_hash = hash_bytes(counter_hash, mesh_data_bvh_offsets.data(),
+		sizeof(int) * mesh_data_bvh_offsets.size());
+	counter_hash = hash_bytes(counter_hash, bvh_counter_results.data(),
+		sizeof(uint64_t) * bvh_counter_results.size());
+	if (cpu_config.separate_primary_shadow_counters) {
+		counter_hash = hash_bytes(counter_hash, bvh_counter_shadow_results.data(),
+			sizeof(uint64_t) * bvh_counter_shadow_results.size());
+	}
+	header.counter_hash = counter_hash;
+
+	FILE * file = nullptr;
+#ifdef _WIN32
+	fopen_s(&file, cpu_config.counter_cache_save_filename.c_str(), "wb");
+#else
+	file = fopen(cpu_config.counter_cache_save_filename.c_str(), "wb");
+#endif
+	const bool success = file &&
+		fwrite(&header, sizeof(header), 1, file) == 1 &&
+		fwrite(mesh_data_bvh_offsets.data(), sizeof(int), mesh_data_bvh_offsets.size(), file) == mesh_data_bvh_offsets.size() &&
+		fwrite(bvh_counter_results.data(), sizeof(uint64_t), bvh_counter_results.size(), file) == bvh_counter_results.size() &&
+		(!cpu_config.separate_primary_shadow_counters ||
+			fwrite(bvh_counter_shadow_results.data(), sizeof(uint64_t), bvh_counter_shadow_results.size(), file) == bvh_counter_shadow_results.size());
+	if (file) fclose(file);
+	if (!success) {
+		IO::print("Failed to write counter cache '{}'.\n"_sv, cpu_config.counter_cache_save_filename);
+		IO::exit(1);
+	}
+	IO::print("Saved {} BVH traversal counters to '{}'.\n"_sv,
+		bvh_counter_count, cpu_config.counter_cache_save_filename);
+}
+
+void Integrator::load_counter_cache() {
+	if (counter_cache_loaded || cpu_config.counter_cache_load_filename.is_empty()) return;
+
+	FILE * file = nullptr;
+#ifdef _WIN32
+	fopen_s(&file, cpu_config.counter_cache_load_filename.c_str(), "rb");
+#else
+	file = fopen(cpu_config.counter_cache_load_filename.c_str(), "rb");
+#endif
+	CounterCacheHeader header = { };
+	if (!file || fread(&header, sizeof(header), 1, file) != 1) {
+		if (file) fclose(file);
+		IO::print("Failed to open counter cache '{}'.\n"_sv, cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	const uint32_t expected_flags = cpu_config.separate_primary_shadow_counters
+		? COUNTER_CACHE_FLAG_SEPARATE_SHADOW : 0u;
+	const bool metadata_matches =
+		memcmp(header.magic, "BVHCNT01", 8) == 0 &&
+		header.version == COUNTER_CACHE_VERSION &&
+		header.flags == expected_flags &&
+		header.node_count == bvh_counter_count &&
+		header.mesh_offset_count == mesh_data_bvh_offsets.size() &&
+		header.counter_frames == cpu_config.counter_collection_frames &&
+		header.counter_bounces == cpu_config.counter_collection_bounces &&
+		header.quaternions_per_position == cpu_config.counter_quaternions_per_position &&
+		header.quaternion_distribution == uint32_t(cpu_config.counter_quaternion_distribution) &&
+		header.quaternion_roll_mode == uint32_t(cpu_config.counter_quaternion_roll_mode) &&
+		header.camera_yaw_degrees == cpu_config.counter_camera_valid_yaw_degrees &&
+		header.camera_pitch_degrees == cpu_config.counter_camera_valid_pitch_degrees &&
+		header.single_ray_yaw_degrees == cpu_config.counter_single_ray_valid_yaw_degrees &&
+		header.single_ray_pitch_degrees == cpu_config.counter_single_ray_valid_pitch_degrees &&
+		header.single_ray == uint32_t(cpu_config.counter_quaternion_single_ray) &&
+		header.vertex_rays == uint32_t(cpu_config.enable_vertex_counter_rays) &&
+		header.rays_per_vertex == cpu_config.counter_rays_per_vertex &&
+		header.closest_hit == uint32_t(cpu_config.enable_closest_hit_path_counter) &&
+		header.russian_roulette_disabled == uint32_t(cpu_config.disable_russian_roulette_during_counter_collection) &&
+		header.framebuffer_width == cpu_config.initial_width &&
+		header.framebuffer_height == cpu_config.initial_height &&
+		header.rays_per_pixel == cpu_config.rays_per_pixel_per_frame &&
+		header.russian_roulette_enabled == uint32_t(
+			cpu_config.disable_russian_roulette_during_counter_collection ? false : gpu_config.enable_russian_roulette) &&
+		header.next_event_estimation_enabled == uint32_t(gpu_config.enable_next_event_estimation);
+	if (!metadata_matches) {
+		fclose(file);
+		IO::print("Counter cache '{}' does not match the current collection settings or BVH size.\n"_sv,
+			cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	Array<int> cached_offsets(mesh_data_bvh_offsets.size());
+	bvh_counter_results.resize(bvh_counter_count);
+	if (cpu_config.separate_primary_shadow_counters) {
+		bvh_counter_shadow_results.resize(bvh_counter_count);
+	}
+	const bool read_success =
+		fread(cached_offsets.data(), sizeof(int), cached_offsets.size(), file) == cached_offsets.size() &&
+		fread(bvh_counter_results.data(), sizeof(uint64_t), bvh_counter_results.size(), file) == bvh_counter_results.size() &&
+		(!cpu_config.separate_primary_shadow_counters ||
+			fread(bvh_counter_shadow_results.data(), sizeof(uint64_t), bvh_counter_shadow_results.size(), file) == bvh_counter_shadow_results.size());
+	fclose(file);
+	if (!read_success || memcmp(cached_offsets.data(), mesh_data_bvh_offsets.data(),
+		sizeof(int) * mesh_data_bvh_offsets.size()) != 0) {
+		IO::print("Counter cache '{}' is truncated or has incompatible BVH offsets.\n"_sv,
+			cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	uint64_t counter_hash = 1469598103934665603ull;
+	counter_hash = hash_bytes(counter_hash, cached_offsets.data(), sizeof(int) * cached_offsets.size());
+	counter_hash = hash_bytes(counter_hash, bvh_counter_results.data(), sizeof(uint64_t) * bvh_counter_results.size());
+	if (cpu_config.separate_primary_shadow_counters) {
+		counter_hash = hash_bytes(counter_hash, bvh_counter_shadow_results.data(),
+			sizeof(uint64_t) * bvh_counter_shadow_results.size());
+	}
+	if (header.counter_hash != counter_hash || header.topology_hash != counter_cache_topology_hash()) {
+		IO::print("Counter cache '{}' failed its checksum or BVH topology validation.\n"_sv,
+			cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	counter_cache_loaded = true;
+	IO::print("Loaded {} BVH traversal counters from '{}'; collection pass skipped.\n"_sv,
+		bvh_counter_count, cpu_config.counter_cache_load_filename);
+}
+
+void Integrator::collapseBVH() {
+	//bv2 -> bvh8
+	ASSERT(!cpu_config.separate_primary_shadow_counters ||
+		bvh_counter_results.size() == bvh_counter_shadow_results.size());
+	ASSERT(std::isfinite(cpu_config.shadow_counter_weight) && cpu_config.shadow_counter_weight >= 0.0f);
+	if (cpu_config.separate_primary_shadow_counters && bvh_counter_results.size() > 0) {
+		IO::print("Separate counter TLAS roots: primary {}, shadow {}, weight {}, mode {}.\n"_sv,
+			bvh_counter_results[0], bvh_counter_shadow_results[0], cpu_config.shadow_counter_weight,
+			cpu_config.normalize_primary_shadow_counters ? "root-normalized" : "raw-count");
+	}
+	if (!cpu_config.separate_primary_shadow_counters && bvh_counter_results.size() > 0) {
+		if (cpu_config.enable_vertex_counter_rays && cpu_config.enable_vertex_counter_shadow_nee) {
+			IO::print("Unified vertex P+S TLAS root: {}.\n"_sv, bvh_counter_results[0]);
+		} else if (cpu_config.counter_quaternion_single_ray &&
+			cpu_config.counter_quaternions_per_position > 0) {
+			IO::print("Unified quaternion single-ray TLAS root: {}.\n"_sv, bvh_counter_results[0]);
+		} else {
+			IO::print("Unified pixel TLAS root: {}.\n"_sv, bvh_counter_results[0]);
 		}
 	}
 
-	//mesh도 재조정 필요
+	// Encode a normalized primary/shadow mixture back into a high-precision
+	// integer counter distribution. Each TLAS/BLAS must use its own roots:
+	//   q_i = (P_i/P_root + w*S_i/S_root) / (1+w)
+	// Missing components are omitted from the denominator so the local root
+	// remains exactly one. The converter can then keep using node/root (DP) or
+	// child/parent (Wald) ratios without knowing about the two source buffers.
+	constexpr uint64_t normalized_counter_scale = 1ull << 52;
+	auto make_local_counter = [&](size_t base, size_t count) {
+		Array<uint64_t> local_counter(count);
+		if (!(counterCollapse || guRDTC)) return local_counter;
+
+		ASSERT(base + count <= bvh_counter_results.size());
+		if (!cpu_config.separate_primary_shadow_counters) {
+			for (size_t n = 0; n < count; n++) local_counter[n] = bvh_counter_results[base + n];
+			return local_counter;
+		}
+
+		ASSERT(base + count <= bvh_counter_shadow_results.size());
+		if (!cpu_config.normalize_primary_shadow_counters) {
+			const long double shadow_weight = cpu_config.shadow_counter_weight;
+			const long double maximum_counter = std::numeric_limits<uint64_t>::max();
+			for (size_t n = 0; n < count; n++) {
+				const long double combined_counter =
+					static_cast<long double>(bvh_counter_results[base + n]) +
+					shadow_weight * static_cast<long double>(bvh_counter_shadow_results[base + n]);
+				local_counter[n] = combined_counter >= maximum_counter
+					? std::numeric_limits<uint64_t>::max()
+					: static_cast<uint64_t>(std::floor(combined_counter + 0.5L));
+			}
+			return local_counter;
+		}
+
+		const uint64_t primary_root = bvh_counter_results[base];
+		const uint64_t shadow_root = bvh_counter_shadow_results[base];
+		const double primary_mix_weight = primary_root > 0 ? 1.0 : 0.0;
+		const double shadow_mix_weight = shadow_root > 0 ? double(cpu_config.shadow_counter_weight) : 0.0;
+		const double mix_weight_sum = primary_mix_weight + shadow_mix_weight;
+		if (mix_weight_sum == 0.0) return local_counter;
+
+		for (size_t n = 0; n < count; n++) {
+			const double primary_probability = primary_root > 0
+				? Math::min(double(bvh_counter_results[base + n]) / double(primary_root), 1.0)
+				: 0.0;
+			const double shadow_probability = shadow_root > 0
+				? Math::min(double(bvh_counter_shadow_results[base + n]) / double(shadow_root), 1.0)
+				: 0.0;
+			const double mixture_probability =
+				(primary_mix_weight * primary_probability + shadow_mix_weight * shadow_probability) / mix_weight_sum;
+			ASSERT(std::isfinite(mixture_probability));
+			local_counter[n] = static_cast<uint64_t>(std::floor(
+				mixture_probability * double(normalized_counter_scale) + 0.5));
+		}
+		return local_counter;
+	};
+
+	if (target_wide_bvh_type == BVHType::BVH4) {
+		const size_t mesh_data_count = scene.asset_manager.mesh_datas.size();
+		auto convert_to_bvh4 = [&](BVH2 & source, Array<uint64_t> local_counter, bool allow_leaf_merging) {
+			OwnPtr<BVH4> destination = make_owned<BVH4>();
+			BVH4Converter converter(*destination.get(), source);
+			converter.counterCollapse = counterCollapse;
+			converter.counterCostLambda = cpu_config.counter_cost_lambda;
+			converter.counterCostMode = cpu_config.counter_cost_mode;
+			converter.counterCollapseMaxDepth = cpu_config.counter_collapse_max_depth;
+			converter.legacyCounterPrimitiveCost = cpu_config.legacy_counter_primitive_cost;
+			converter.allowLeafMerging = allow_leaf_merging;
+			converter.counter = std::move(local_counter);
+			if (waldCollapse) converter.convert_greedy();
+			else converter.convert_dp();
+			return destination;
+		};
+
+		for (size_t mesh_index = 0; mesh_index < mesh_data_count; ++mesh_index) {
+			BVH2 & source = *static_cast<BVH2 *>(scene.asset_manager.mesh_datas[mesh_index].bvh.get());
+			Array<uint64_t> local_counter = make_local_counter(
+				mesh_data_bvh_offsets[mesh_index], source.nodes.size());
+			scene.asset_manager.mesh_datas[mesh_index].bvh =
+				convert_to_bvh4(source, std::move(local_counter), true);
+		}
+
+		BVH2 & source_tlas = *static_cast<BVH2 *>(tlas.get());
+		Array<uint64_t> tlas_counter = make_local_counter(0, source_tlas.nodes.size());
+		tlas = convert_to_bvh4(source_tlas, std::move(tlas_counter), false);
+
+		mesh_data_bvh_offsets.resize(mesh_data_count);
+		mesh_data_triangle_offsets.resize(mesh_data_count);
+		Array<int> mesh_data_index_offsets(mesh_data_count);
+		size_t aggregated_bvh_node_count = 2 * scene.meshes.size();
+		size_t aggregated_triangle_count = 0;
+		size_t aggregated_index_count = 0;
+		for (size_t mesh_index = 0; mesh_index < mesh_data_count; ++mesh_index) {
+			mesh_data_bvh_offsets[mesh_index] = aggregated_bvh_node_count;
+			mesh_data_triangle_offsets[mesh_index] = aggregated_triangle_count;
+			mesh_data_index_offsets[mesh_index] = aggregated_index_count;
+			aggregated_bvh_node_count += scene.asset_manager.mesh_datas[mesh_index].bvh->node_count();
+			aggregated_triangle_count += scene.asset_manager.mesh_datas[mesh_index].triangles.size();
+			aggregated_index_count += scene.asset_manager.mesh_datas[mesh_index].bvh->indices.size();
+		}
+
+		Array<CUDATriangle> aggregated_triangles(aggregated_index_count);
+		Array<int> aggregated_triangle_material_ids(aggregated_index_count);
+		reverse_indices.resize(aggregated_triangle_count);
+		for (int mesh_index = 0; mesh_index < mesh_data_count; ++mesh_index) {
+			const MeshData & mesh_data = scene.asset_manager.mesh_datas[mesh_index];
+			for (size_t i = 0; i < mesh_data.bvh->indices.size(); ++i) {
+				const int source_triangle_index = mesh_data.bvh->indices[i];
+				const Triangle & triangle = mesh_data.triangles[source_triangle_index];
+				const int destination_index = mesh_data_index_offsets[mesh_index] + int(i);
+				aggregated_triangle_material_ids[destination_index] =
+					mesh_data.material_ids.size() == mesh_data.triangles.size()
+					? mesh_data.material_ids[source_triangle_index] : INVALID;
+				aggregated_triangles[destination_index].position_0 = triangle.position_0;
+				aggregated_triangles[destination_index].position_edge_1 = triangle.position_1 - triangle.position_0;
+				aggregated_triangles[destination_index].position_edge_2 = triangle.position_2 - triangle.position_0;
+				aggregated_triangles[destination_index].normal_0 = triangle.normal_0;
+				aggregated_triangles[destination_index].normal_edge_1 = triangle.normal_1 - triangle.normal_0;
+				aggregated_triangles[destination_index].normal_edge_2 = triangle.normal_2 - triangle.normal_0;
+				aggregated_triangles[destination_index].tex_coord_0 = triangle.tex_coord_0;
+				aggregated_triangles[destination_index].tex_coord_edge_1 = triangle.tex_coord_1 - triangle.tex_coord_0;
+				aggregated_triangles[destination_index].tex_coord_edge_2 = triangle.tex_coord_2 - triangle.tex_coord_0;
+				reverse_indices[mesh_data_triangle_offsets[mesh_index] + source_triangle_index] = destination_index;
+			}
+		}
+		CUDAMemory::memcpy_async(ptr_triangles, aggregated_triangles.data(), aggregated_triangles.size(), memory_stream);
+		CUDAMemory::memcpy_async(ptr_triangle_material_ids, aggregated_triangle_material_ids.data(), aggregated_triangle_material_ids.size(), memory_stream);
+
+		Array<BVHNode4> aggregated_bvh_nodes(aggregated_bvh_node_count);
+		const BVH4 & rebuilt_tlas = static_cast<const BVH4 &>(*tlas.get());
+		ASSERT(rebuilt_tlas.nodes.size() <= 2 * scene.meshes.size());
+		for (size_t node_index = 0; node_index < rebuilt_tlas.nodes.size(); ++node_index) {
+			aggregated_bvh_nodes[node_index] = rebuilt_tlas.nodes[node_index];
+		}
+		for (int mesh_index = 0; mesh_index < mesh_data_count; ++mesh_index) {
+			const MeshData & mesh_data = scene.asset_manager.mesh_datas[mesh_index];
+			const BVH4 & bvh = static_cast<const BVH4 &>(*mesh_data.bvh.get());
+			BVHNode4 * destination = aggregated_bvh_nodes.data() + mesh_data_bvh_offsets[mesh_index];
+			for (size_t node_index = 0; node_index < bvh.nodes.size(); ++node_index) {
+				destination[node_index] = bvh.nodes[node_index];
+				const int child_count = destination[node_index].get_child_count();
+				for (int child_slot = 0; child_slot < child_count; ++child_slot) {
+					if (destination[node_index].is_leaf(child_slot))
+						destination[node_index].get_index(child_slot) += mesh_data_index_offsets[mesh_index];
+					else
+						destination[node_index].get_index(child_slot) += mesh_data_bvh_offsets[mesh_index];
+				}
+			}
+		}
+
+		for (int mesh_index = 0; mesh_index < scene.meshes.size(); ++mesh_index) {
+			const Mesh & mesh = scene.meshes[tlas->indices[mesh_index]];
+			pinned_mesh_bvh_root_indices[mesh_index] =
+				mesh_data_bvh_offsets[mesh.mesh_data_handle.handle] | (mesh.has_identity_transform() << 31);
+			ASSERT(mesh.material_handle.handle != INVALID);
+			pinned_mesh_material_ids[mesh_index] = mesh.material_handle.handle;
+			memcpy(pinned_mesh_transforms[mesh_index].cells, mesh.transform.cells, sizeof(Matrix3x4));
+			memcpy(pinned_mesh_transforms_inv[mesh_index].cells, mesh.transform_inv.cells, sizeof(Matrix3x4));
+			memcpy(pinned_mesh_transforms_prev[mesh_index].cells, mesh.transform_prev.cells, sizeof(Matrix3x4));
+		}
+		CUDAMemory::memcpy_async(ptr_mesh_bvh_root_indices, pinned_mesh_bvh_root_indices, scene.meshes.size(), memory_stream);
+		CUDAMemory::memcpy_async(ptr_mesh_material_ids, pinned_mesh_material_ids, scene.meshes.size(), memory_stream);
+		CUDAMemory::memcpy_async(ptr_mesh_transforms, pinned_mesh_transforms, scene.meshes.size(), memory_stream);
+		CUDAMemory::memcpy_async(ptr_mesh_transforms_inv, pinned_mesh_transforms_inv, scene.meshes.size(), memory_stream);
+		CUDAMemory::memcpy_async(ptr_mesh_transforms_prev, pinned_mesh_transforms_prev, scene.meshes.size(), memory_stream);
+
+		CUDAMemory::free(ptr_bvh_nodes_2);
+		ptr_bvh_nodes_4 = CUDAMemory::malloc<BVHNode4>(aggregated_bvh_nodes);
+		cuda_module.get_global("bvh4_nodes").set_value(ptr_bvh_nodes_4);
+		tlas_converter = make_owned<BVH4Converter>(static_cast<BVH4 &>(*tlas.get()), tlas_raw);
+		cpu_config.bvh_type = BVHType::BVH4;
+		return;
+	}
+
 	size_t mesh_data_count = scene.asset_manager.mesh_datas.size();
-	mesh_data_bvh_offsets.clear();
-	mesh_data_triangle_offsets.clear();
+	for (size_t i = 0; i < mesh_data_count; i++) {
+		BVH2& oldBvh = *static_cast<BVH2*>(scene.asset_manager.mesh_datas[i].bvh.get());
+		const size_t base = mesh_data_bvh_offsets[i];
+		Array<uint64_t> local_counter = make_local_counter(base, oldBvh.nodes.size());
+		OwnPtr<BVH8> newBvh = make_owned<BVH8>();
+		BVH8Converter converter(*newBvh.get(), oldBvh);
+		//조건에 따라 converter 조건 결정
+		converter.counterCollapse = counterCollapse;
+		converter.counterCostLambda = cpu_config.counter_cost_lambda;
+		converter.counterCostMode = cpu_config.counter_cost_mode;
+		converter.waldCollapseMetric = cpu_config.wald_collapse_metric;
+		converter.waldSahMaxDepth = cpu_config.wald_sah_max_depth;
+		converter.waldPrimitiveWeight = cpu_config.wald_primitive_weight;
+		converter.waldPrimitiveMaxPenalty = cpu_config.wald_primitive_max_penalty;
+		converter.waldOverlapBetaMax = cpu_config.wald_overlap_beta_max;
+		converter.waldOverlapBetaPower = cpu_config.wald_overlap_beta_power;
+		converter.counterCollapseMaxDepth = cpu_config.counter_collapse_max_depth;
+		converter.legacyCounterPrimitiveCost = cpu_config.legacy_counter_primitive_cost;
+		converter.guRDTC = guRDTC;
+		converter.guRDTCThreshold = guRDTCThreshold;
+		converter.counter = std::move(local_counter);
+		if (guRDTC)
+			converter.convert_gu_rdtc();
+		else if (waldCollapse)
+			converter.convert_greedy();
+		else
+			converter.convert();
+
+		scene.asset_manager.mesh_datas[i].bvh = std::move(newBvh);
+	}
+
+	const BVH2& oldTlas = *static_cast<BVH2*>(tlas.get());
+	Array<uint64_t> local_counter = make_local_counter(0, oldTlas.nodes.size());
+	OwnPtr<BVH8> newTlas = make_owned<BVH8>();
+	
+	BVH8Converter converter(*newTlas.get(), oldTlas);
+	converter.counterCollapse = counterCollapse;
+	converter.counterCostLambda = cpu_config.counter_cost_lambda;
+	converter.counterCostMode = cpu_config.counter_cost_mode;
+	converter.waldCollapseMetric = cpu_config.wald_collapse_metric;
+	converter.waldSahMaxDepth = cpu_config.wald_sah_max_depth;
+	converter.waldPrimitiveWeight = cpu_config.wald_primitive_weight;
+	converter.waldPrimitiveMaxPenalty = cpu_config.wald_primitive_max_penalty;
+	converter.waldOverlapBetaMax = cpu_config.wald_overlap_beta_max;
+	converter.waldOverlapBetaPower = cpu_config.wald_overlap_beta_power;
+	converter.counterCollapseMaxDepth = cpu_config.counter_collapse_max_depth;
+	converter.legacyCounterPrimitiveCost = cpu_config.legacy_counter_primitive_cost;
+	converter.guRDTC = guRDTC;
+	converter.guRDTCThreshold = guRDTCThreshold;
+	converter.counter = std::move(local_counter);
+	if (guRDTC)
+		converter.convert_gu_rdtc();
+	else if (waldCollapse)
+		converter.convert_greedy();
+	else
+		converter.convert();
+	tlas = std::move(newTlas);
+	
+	//aggregated bvh8 upload
 	mesh_data_bvh_offsets.resize(mesh_data_count);
 	mesh_data_triangle_offsets.resize(mesh_data_count);
 
-	Array<int> rebuild_mesh_data_index_offsets(mesh_data_count);
-	size_t aggregated_bvh_node_count = 2 * scene.meshes.size();
+	Array<int> mesh_data_index_offsets(mesh_data_count);
+
+	size_t aggregated_bvh_node_count = 2 * scene.meshes.size(); // Reserve 2 times Mesh count for TLAS
 	size_t aggregated_triangle_count = 0;
 	size_t aggregated_index_count = 0;
 
 	for (size_t i = 0; i < mesh_data_count; i++) {
 		mesh_data_bvh_offsets[i] = aggregated_bvh_node_count;
 		mesh_data_triangle_offsets[i] = aggregated_triangle_count;
-		rebuild_mesh_data_index_offsets[i] = aggregated_index_count;
+		mesh_data_index_offsets[i] = aggregated_index_count; //bvh starting positions
 
 		aggregated_bvh_node_count += scene.asset_manager.mesh_datas[i].bvh->node_count();
 		aggregated_triangle_count += scene.asset_manager.mesh_datas[i].triangles.size();
@@ -986,48 +1458,55 @@ void Integrator::rebuild_bvh8_from_counters() {
 
 	for (int m = 0; m < mesh_data_count; m++) {
 		const MeshData& mesh_data = scene.asset_manager.mesh_datas[m];
-		
+
 		for (size_t i = 0; i < mesh_data.bvh->indices.size(); i++) {
-			int originalIndex = mesh_data.bvh->indices[i];
-			int gpuTriangleIndex = rebuild_mesh_data_index_offsets[m] + i;
-			const Triangle& triangle = mesh_data.triangles[originalIndex];
-			aggregated_triangle_material_ids[rebuild_mesh_data_index_offsets[m] + i] = mesh_data.material_ids.size() == mesh_data.triangles.size() ? mesh_data.material_ids[originalIndex] : INVALID;
+			int index = mesh_data.bvh->indices[i];
+			const Triangle& triangle = mesh_data.triangles[index];
+			aggregated_triangle_material_ids[mesh_data_index_offsets[m] + i] =
+				mesh_data.material_ids.size() == mesh_data.triangles.size()
+				? mesh_data.material_ids[index]
+				: INVALID;
 
-			aggregated_triangles[gpuTriangleIndex].position_0 = triangle.position_0;
-			aggregated_triangles[gpuTriangleIndex].position_edge_1 = triangle.position_1 - triangle.position_0;
-			aggregated_triangles[gpuTriangleIndex].position_edge_2 = triangle.position_2 - triangle.position_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].position_0 = triangle.position_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].position_edge_1 = triangle.position_1 - triangle.position_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].position_edge_2 = triangle.position_2 - triangle.position_0;
 
-			aggregated_triangles[gpuTriangleIndex].normal_0 = triangle.normal_0;
-			aggregated_triangles[gpuTriangleIndex].normal_edge_1 = triangle.normal_1 - triangle.normal_0;
-			aggregated_triangles[gpuTriangleIndex].normal_edge_2 = triangle.normal_2 - triangle.normal_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].normal_0 = triangle.normal_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].normal_edge_1 = triangle.normal_1 - triangle.normal_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].normal_edge_2 = triangle.normal_2 - triangle.normal_0;
 
-			aggregated_triangles[gpuTriangleIndex].tex_coord_0 = triangle.tex_coord_0;
-			aggregated_triangles[gpuTriangleIndex].tex_coord_edge_1 = triangle.tex_coord_1 - triangle.tex_coord_0;
-			aggregated_triangles[gpuTriangleIndex].tex_coord_edge_2 = triangle.tex_coord_2 - triangle.tex_coord_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].tex_coord_0 = triangle.tex_coord_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].tex_coord_edge_1 = triangle.tex_coord_1 - triangle.tex_coord_0;
+			aggregated_triangles[mesh_data_index_offsets[m] + i].tex_coord_edge_2 = triangle.tex_coord_2 - triangle.tex_coord_0;
 
-			reverse_indices[mesh_data_triangle_offsets[m] + originalIndex] = gpuTriangleIndex;
+			reverse_indices[mesh_data_triangle_offsets[m] + index] = mesh_data_index_offsets[m] + i;
 		}
 	}
 
-	ASSERT(aggregated_index_count == triangle_counter_count);
+	// 기존 triangle GPU allocation 재사용
+	CUDAMemory::memcpy_async(ptr_triangles, aggregated_triangles.data(), aggregated_triangles.size(), memory_stream);
+	CUDAMemory::memcpy_async(ptr_triangle_material_ids, aggregated_triangle_material_ids.data(), aggregated_triangle_material_ids.size(), memory_stream);
 
-	CUDAMemory::memcpy(ptr_triangles, aggregated_triangles.data(), aggregated_index_count);
-	CUDAMemory::memcpy(ptr_triangle_material_ids, aggregated_triangle_material_ids.data(), aggregated_index_count);
-	
 	Array<BVHNode8> aggregated_bvh_nodes(aggregated_bvh_node_count);
-	const BVH8& rebuiltTlas = *static_cast<const BVH8*>(tlas.get());
-	const size_t tlasCapacity = 2 * scene.meshes.size();
 
-	ASSERT(rebuiltTlas.nodes.size() <= tlasCapacity);
-	for (size_t n = 0; n < rebuiltTlas.nodes.size(); n++) {
-		aggregated_bvh_nodes[n] = rebuiltTlas.nodes[n];
+	// BVH8 traversal always starts at global node 0.  The first
+	// 2 * mesh_count slots are reserved for the TLAS, so populate that region
+	// before appending the offset-adjusted BLAS nodes below.  TLAS node-local
+	// child/primitive bases intentionally remain unchanged: its leaf primitive
+	// indices address tlas->indices, not the aggregated BLAS-node array.
+	const BVH8 & rebuilt_tlas = static_cast<const BVH8 &>(*tlas.get());
+	ASSERT(rebuilt_tlas.nodes.size() <= 2 * scene.meshes.size());
+	for (size_t n = 0; n < rebuilt_tlas.nodes.size(); n++) {
+		aggregated_bvh_nodes[n] = rebuilt_tlas.nodes[n];
 	}
 
+	// Each individual BVH needs to put its Nodes in a shared aggregated array of BVH Nodes before being upload to the GPU
+	// The procedure to do this is different for each BVH type
 	for (int m = 0; m < mesh_data_count; m++) {
 		const MeshData& mesh_data = scene.asset_manager.mesh_datas[m];
 		const BVH8* bvh = static_cast<const BVH8*>(mesh_data.bvh.get());
 
-		int index_offset = rebuild_mesh_data_index_offsets[m];
+		int index_offset = mesh_data_index_offsets[m];
 		int bvh_offset = mesh_data_bvh_offsets[m];
 
 		BVHNode8* dst = aggregated_bvh_nodes.data() + bvh_offset;
@@ -1041,13 +1520,8 @@ void Integrator::rebuild_bvh8_from_counters() {
 		}
 	}
 
-	CUDAMemory::free(ptr_bvh_nodes_8);
-	ptr_bvh_nodes_8 = CUDAMemory::malloc<BVHNode8>(aggregated_bvh_nodes);
-	cuda_module.get_global("bvh8_nodes").set_value(ptr_bvh_nodes_8);
-
-	//rebuild mesh metadata on gpu
 	for (int i = 0; i < scene.meshes.size(); i++) {
-		const Mesh& mesh = scene.meshes[rebuiltTlas.indices[i]];
+		const Mesh& mesh = scene.meshes[tlas->indices[i]];
 
 		pinned_mesh_bvh_root_indices[i] = mesh_data_bvh_offsets[mesh.mesh_data_handle.handle] | (mesh.has_identity_transform() << 31);
 
@@ -1064,10 +1538,15 @@ void Integrator::rebuild_bvh8_from_counters() {
 	CUDAMemory::memcpy_async(ptr_mesh_transforms, pinned_mesh_transforms, scene.meshes.size(), memory_stream);
 	CUDAMemory::memcpy_async(ptr_mesh_transforms_inv, pinned_mesh_transforms_inv, scene.meshes.size(), memory_stream);
 	CUDAMemory::memcpy_async(ptr_mesh_transforms_prev, pinned_mesh_transforms_prev, scene.meshes.size(), memory_stream);
+	// material / transform / inverse / previous도 동일
 
-	// A rebuild may change the aggregate BVH8-node count. Recreate and bind
-	// the counter before a later collection pass traverses this new layout.
-	resize_bvh_counter_buffer(aggregated_bvh_node_count);
+	CUDAMemory::free(ptr_bvh_nodes_2);
+	ptr_bvh_nodes_8 = CUDAMemory::malloc<BVHNode8>(aggregated_bvh_nodes);
+	cuda_module.get_global("bvh8_nodes").set_value(ptr_bvh_nodes_8);
 
-	printf("Rebuilding bvh with ray distribution has been finished.\n");
+	tlas_converter = make_owned<BVH8Converter>(static_cast<BVH8&>(*tlas.get()), tlas_raw);
+
+
+	cpu_config.bvh_type = BVHType::BVH8;
+	//이후 trace 커널을 bvh8로 수정(이건 pathtracerer에서 필요)
 }

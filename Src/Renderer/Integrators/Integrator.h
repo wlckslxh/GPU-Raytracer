@@ -15,10 +15,6 @@
 
 #include "Util/PMJ.h"
 
-//jichan add
-#include "BVH/Rebuilders/BVH8RebuildRayDistribution.h"
-#include "Core/Timer.h"
-
 
 // Mirror CUDA vector types
 struct alignas(8)  float2 { float x, y; };
@@ -117,8 +113,8 @@ struct Integrator {
 			int     alpha_masked;
 			float   alpha;
 			float   alpha_cutoff;
-			float   padding_0;
-			float   padding_1;
+			int     base_color_texture_is_srgb;
+			float   occlusion_strength;
 		} pbr_metallic_roughness;
 		struct {
 			int   medium_id;
@@ -137,6 +133,9 @@ struct Integrator {
 	CUDAMemory::Ptr<Material::Type> ptr_material_types;
 	CUDAMemory::Ptr<CUDAMaterial>   ptr_materials;
 	CUDAMemory::Ptr<int>            ptr_material_emissive_texture_ids;
+	CUDAMemory::Ptr<int>            ptr_material_emissive_texture_is_srgb;
+	CUDAMemory::Ptr<int>            ptr_material_normal_texture_ids;
+	CUDAMemory::Ptr<int>            ptr_material_occlusion_texture_ids;
 	CUDAMemory::Ptr<Vector4>        ptr_material_emissions;
 
 	struct alignas(float4) CUDAMedium {
@@ -178,30 +177,20 @@ struct Integrator {
 	CUDAMemory::Ptr<BVHNode8>  ptr_bvh_nodes_8;
 	//jichan add
 	CUDAMemory::Ptr<uint64_t>  ptr_bvh_counter;
+	CUDAMemory::Ptr<uint64_t>  ptr_bvh_counter_shadow;
 	CUDAMemory::Ptr<uint64_t> ptr_triangle_counter;
 	CUDAMemory::Ptr<uint64_t> ptr_mesh_counter;
+	CUDAMemory::Ptr<int>      ptr_bvh2_parent_indices;
 	size_t bvh_counter_count = 0;
 	size_t triangle_counter_count = 0;
 	size_t mesh_counter_count = 0;
 	uint64_t bvh_counter_dumped = 0;
 	CUDAMemory::Ptr<bool> ptr_counter_mode;
-	Array<int> mesh_data_index_offsets;
-	struct CounterTotals {
-		uint64_t node_visits = 0;
-		uint64_t triangle_tests = 0;
-		uint64_t mesh_visits = 0;
-	};
-	Array<CounterTotals> counter_totals;
-	struct RebuildMetadataRecord {
-		uint32_t iteration = 0;
-		int bvh_index = INVALID; // -1 for TLAS, otherwise MeshData/BLAS index
-		bool is_tlas = false;
-		BVH8RebuildMetadata metadata;
-	};
-	Array<RebuildMetadataRecord> rebuild_metadata_records;
-	Array<float> rebuild_fps;
-	String rebuild_control_tag;
-	//jichan add end
+	CUDAMemory::Ptr<bool> ptr_closest_hit_path_counter_mode;
+	Array<uint64_t> bvh_counter_results;
+	Array<uint64_t> bvh_counter_shadow_results;
+	Array<uint64_t> triangle_counter_results;
+	Array<uint64_t> mesh_counter_results;
 
 	CUDAMemory::Ptr<int>       ptr_mesh_bvh_root_indices;
 	CUDAMemory::Ptr<int>       ptr_mesh_material_ids;
@@ -244,26 +233,95 @@ struct Integrator {
 	AOV aovs[size_t(AOVType::COUNT)];
 	CUDAModule::Global global_aovs;
 
-	//jichan add
-	enum rebuildState {
-		invalid,
-		collectingCounter,
-		previousBVHFps,
-		rebuildBVHFps,
-		collectingRebuiltCounter
+	enum class ExperimentState : uint8_t {
+		IDLE,
+		PREPARING_WIDE_BVH,
+		COLLECTING_COUNTERS,
+		WARMING_UP_FPS,
+		MEASURING_FPS,
+		FINISHED
 	};
-	bool counter_mode = false;
-	uint8_t rebuildingState = counter_mode;
+	ExperimentState experiment_state = ExperimentState::IDLE;
 	uint64_t measuringFrame = 0;
-	uint64_t counter_limit = 200ull;
-	uint32_t rebuild_generation = 0;
-	uint32_t rebuild_iteration_limit = 1;
-	bool rebuild_statistics_written = false;
-	bool dump_bvh_counter = false;
-	float total_frame_time = 0;
-	//jichan add end
+	uint64_t fps_rotation_index = 0;
+	uint64_t fps_station_index = 0;
+	double total_frame_time_ms = 0.0;
+	float experiment_fps = 0.0f;
+	bool experiment_finished = false;
+	bool counter_mode = false;
+	bool counter_cache_loaded = false;
+	bool counterCollapse = true;
+	bool waldCollapse = false;
+	bool guRDTC = false;
+	bool russian_roulette_disabled_for_counter_collection = false;
+	bool russian_roulette_before_counter_collection = true;
+	uint64_t guRDTCThreshold = 32ull;
+	BVHType source_bvh_type = BVHType::BVH;
+	BVHType target_wide_bvh_type = BVHType::BVH8;
 
 	Integrator(Scene & scene) : scene(scene) {
+		source_bvh_type = cpu_config.bvh_type;
+		counterCollapse = cpu_config.enable_counter_collapse;
+		waldCollapse = cpu_config.enable_wald_collapse;
+		guRDTC = cpu_config.enable_gu_rdtc;
+		guRDTCThreshold = cpu_config.gu_rdtc_threshold;
+		if (cpu_config.counter_quaternions_per_position > 0 && cpu_config.enable_vertex_counter_rays) {
+			IO::print("Uniform camera-quaternion counter sampling cannot be combined with vertex counter rays.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.counter_quaternion_single_ray && cpu_config.counter_quaternions_per_position <= 0) {
+			IO::print("Quaternion single-ray counter mode requires --counter-quaternions-per-position greater than zero.\n"_sv);
+			IO::exit(1);
+		}
+		if (cpu_config.enable_bvh2_to_bvh8_experiment && cpu_config.enable_bvh2_to_bvh4_experiment) {
+			IO::print("Only one of --bvh2-to-bvh4-experiment and --bvh2-to-bvh8-experiment may be enabled.\n"_sv);
+			IO::exit(1);
+		}
+		if (!cpu_config.counter_cache_save_filename.is_empty() && !cpu_config.counter_cache_load_filename.is_empty()) {
+			IO::print("Only one of --counter-cache-save and --counter-cache-load may be specified.\n"_sv);
+			IO::exit(1);
+		}
+		const bool wide_bvh_experiment =
+			cpu_config.enable_bvh2_to_bvh8_experiment || cpu_config.enable_bvh2_to_bvh4_experiment;
+		if (wide_bvh_experiment) {
+			target_wide_bvh_type = cpu_config.enable_bvh2_to_bvh4_experiment ? BVHType::BVH4 : BVHType::BVH8;
+			if (cpu_config.wald_collapse_metric != WaldCollapseMetric::SURFACE_AREA) {
+				if (!waldCollapse) {
+					IO::print("Non-default Wald collapse metrics require --wald-collapse true.\n"_sv);
+					IO::exit(1);
+				}
+				if (counterCollapse || guRDTC) {
+					IO::print("Standalone Wald collapse metrics require --counter-collapse false and --gu-rdtc false.\n"_sv);
+					IO::exit(1);
+				}
+				if (target_wide_bvh_type != BVHType::BVH8) {
+					IO::print("Non-default Wald collapse metrics are currently supported only by the BVH8 experiment path.\n"_sv);
+					IO::exit(1);
+				}
+			}
+			if (target_wide_bvh_type == BVHType::BVH4 && guRDTC) {
+				IO::print("Gu RDTC is currently supported only by the BVH8 experiment path.\n"_sv);
+				IO::exit(1);
+			}
+			// A geometric collapse does not consume traversal counters. Do not run
+			// the BVH2 collection pass or allocate its counter buffers in that case.
+			const bool load_counter_cache = !cpu_config.counter_cache_load_filename.is_empty();
+			counter_mode = !load_counter_cache && cpu_config.enable_bvh_counter_collection && (counterCollapse || guRDTC);
+			if (counter_mode || cpu_config.enable_bounce_ray_count_dump) {
+				gpu_config.num_bounces = cpu_config.counter_collection_bounces;
+				if (cpu_config.disable_russian_roulette_during_counter_collection) {
+					russian_roulette_before_counter_collection = gpu_config.enable_russian_roulette;
+					gpu_config.enable_russian_roulette = false;
+					russian_roulette_disabled_for_counter_collection = true;
+				}
+				experiment_state = ExperimentState::COLLECTING_COUNTERS;
+			} else {
+				gpu_config.num_bounces = cpu_config.measurement_bounces;
+				// Geometry uploads exist only after cuda_init, so conversion is
+				// deferred to the first Pathtracer::render call.
+				experiment_state = ExperimentState::PREPARING_WIDE_BVH;
+			}
+		}
 		CUDACALL(cuStreamCreate(&memory_stream, CU_STREAM_NON_BLOCKING));
 	}
 
@@ -319,22 +377,16 @@ struct Integrator {
 
 	bool aov_is_enabled(AOVType aov_type) const { return gpu_config.aov_mask & (1u << int(aov_type)); }
 
-	void aovs_clear_to_zero();
+	void aovs_clear_to_zero(CUstream stream);
+	void aovs_clear_to_zero() { aovs_clear_to_zero(memory_stream); }
 
 	bool aov_render_gui_checkbox(AOVType aov_type, const char * aov_name);
 
 	void build_tlas();
-
-	//jichan add
-	void rebuild_bvh8_from_counters();
-	void clear_counter_buffers();
-	void resize_bvh_counter_buffer(size_t node_count);
-	void begin_counter_collection();
-	void capture_counter_totals();
-	void record_rebuild_metadata(uint32_t iteration, bool is_tlas, int bvh_index, const BVH8RebuildRayDistribution& rebuilder);
-	void record_rebuild_fps(uint32_t iteration, float fps);
-	void write_rebuild_statistics() const;
-	bool has_written_rebuild_statistics() const { return rebuild_statistics_written; }
+	void update_bvh2_parent_indices();
+	uint64_t counter_cache_topology_hash() const;
+	void save_counter_cache() const;
+	void load_counter_cache();
 
 	virtual void update(float delta, Allocator * frame_allocator);
 	virtual void render() = 0;
@@ -371,4 +423,7 @@ struct Integrator {
 		kernel.set_grid_dim(1, grid, 1);
 		kernel.set_shared_memory(block_size_to_shared_memory(block));
 	};
+
+	//jichan add
+	void collapseBVH();
 };
