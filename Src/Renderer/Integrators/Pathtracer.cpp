@@ -471,7 +471,8 @@ void Pathtracer::init_quaternion_counter_directions() {
 		cpu_config.counter_quaternion_roll_mode,
 		cpu_config.counter_single_ray_valid_yaw_degrees,
 		cpu_config.counter_single_ray_valid_pitch_degrees,
-		cpu_config.use_enclosed_camera_views)) {
+		cpu_config.use_enclosed_camera_views,
+		cpu_config.enclosed_counter_station_index)) {
 		IO::print("WARNING: Could not prepare quaternion counter directions.\n"_sv);
 		return;
 	}
@@ -480,7 +481,9 @@ void Pathtracer::init_quaternion_counter_directions() {
 		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::PATH_CONE_REJECTION ||
 		cpu_config.counter_quaternion_distribution == CounterQuaternionDistribution::WORLD_PITCH_REJECTION;
 	const uint64_t source_position_count = cpu_config.use_enclosed_camera_views
-		? uint64_t(scene.enclosed_camera_views.size()) : cpu_config.counter_collection_frames;
+		? (cpu_config.enclosed_counter_station_index >= 0
+			? 1ull : uint64_t(scene.enclosed_camera_views.size()))
+		: cpu_config.counter_collection_frames;
 	const uint64_t stored_direction_count = quaternion_count *
 		(position_window ? cpu_config.counter_collection_frames : 1ull);
 	std::vector<QuaternionCounterDirection> directions;
@@ -1340,6 +1343,9 @@ static const char* get_node_type(
 }
 
 void Pathtracer::begin_wide_bvh_measurement() {
+	if (!cpu_config.counter_cache_load_filename.is_empty() && !counter_cache_loaded) {
+		load_counter_cache();
+	}
 	counter_mode = false;
 	// The counter pass may intentionally use a shorter path than the timed
 	// render. update() uploads this modified GPU configuration before the next
@@ -1463,6 +1469,10 @@ void Pathtracer::render() {
 	event_pool.reset();
 
 	CUDACALL(cuStreamSynchronize(memory_stream));
+	if (experiment_state == ExperimentState::COLLECTING_COUNTERS && !counter_collection_timer_started) {
+		counter_collection_timer.start();
+		counter_collection_timer_started = true;
+	}
 	if (experiment_state == ExperimentState::PREPARING_WIDE_BVH) {
 		begin_wide_bvh_measurement();
 		return; // The asynchronous wide-BVH upload becomes visible next frame.
@@ -1529,6 +1539,12 @@ void Pathtracer::render() {
 				}
 				CUDAMemory::memcpy<uint64_t>(triangle_counter_results.data(), ptr_triangle_counter, triangle_counter_count);
 				CUDAMemory::memcpy<uint64_t>(mesh_counter_results.data(), ptr_mesh_counter, mesh_counter_count);
+				if (counter_collection_timer_started) {
+					IO::print("Counter collection duration: {} us ({} positions, {} directions per position).\n"_sv,
+						counter_collection_timer.stop(), cpu_config.counter_collection_frames,
+						cpu_config.counter_quaternions_per_position);
+				}
+				save_counter_cache();
 				begin_wide_bvh_measurement();
 			}
 		} else {
@@ -1660,6 +1676,12 @@ void Pathtracer::render() {
 			}
 			CUDAMemory::memcpy<uint64_t>(triangle_counter_results.data(), ptr_triangle_counter, triangle_counter_count);
 			CUDAMemory::memcpy<uint64_t>(mesh_counter_results.data(), ptr_mesh_counter, mesh_counter_count);
+			if (counter_collection_timer_started) {
+				IO::print("Counter collection duration: {} us ({} positions, {} directions per position).\n"_sv,
+					counter_collection_timer.stop(), cpu_config.counter_collection_frames,
+					cpu_config.counter_quaternions_per_position);
+			}
+			save_counter_cache();
 
 			begin_wide_bvh_measurement();
 			// Do not count the final BVH2 counter frame as a BVH8 warm-up frame.

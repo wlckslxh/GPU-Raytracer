@@ -1,5 +1,6 @@
 #pragma once
 #include <vector>
+#include "Core/Timer.h"
 #include "Renderer/Integrators/Integrator.h"
 #include "Renderer/Material.h"
 #include "Math/Vector4.h"
@@ -148,6 +149,8 @@ struct BufferSizes {
 };
 
 struct Pathtracer final : Integrator {
+	Timer counter_collection_timer;
+	bool counter_collection_timer_started = false;
 	CUDAKernel kernel_integrate_dielectric;
 	CUDAKernel kernel_integrate_conductor;
 	CUDAKernel kernel_average_dielectric;

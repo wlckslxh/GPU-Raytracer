@@ -11,6 +11,12 @@ struct BVH8Converter final : BVHConverter {
 	bool counterCollapse = false;
 	float counterCostLambda = 1.0f;
 	CounterCostMode counterCostMode = CounterCostMode::ADDITIVE;
+	WaldCollapseMetric waldCollapseMetric = WaldCollapseMetric::SURFACE_AREA;
+	int waldSahMaxDepth = -1;
+	float waldPrimitiveWeight = 0.25f;
+	float waldPrimitiveMaxPenalty = 2.0f;
+	float waldOverlapBetaMax = 0.5f;
+	float waldOverlapBetaPower = 1.0f;
 	int counterCollapseMaxDepth = -1;
 	bool legacyCounterPrimitiveCost = true;
 	// Gu et al. CBTC-RD selection: counter ratio after threshold t, SA ratio
@@ -48,10 +54,15 @@ private:
 
 	Array<Decision> decisions;
 	Array<int> nodeDepths;
+	Array<int> subtreePrimitiveCounts;
+	Array<float> subtreeSahCosts;
 	float counter_visit_cost(int node_index) const;
 	float combine_counter_cost(int node_index, float surface_cost, bool use_counter) const;
 	bool counter_enabled_at_depth(int depth) const;
 	void calculate_depths(int node_index, const Array<BVHNode2> & nodes, int depth);
+	int calculate_greedy_metrics(int node_index, const Array<BVHNode2> & nodes);
+	float greedy_geometry_score(int root_index, int node_index, const Array<BVHNode2> & nodes) const;
+	float frontier_overlap_cost(int root_index, const Array<BVHNode2> & nodes, const int children[8], int child_count) const;
 
 	int calculate_cost(int node_index, const Array<BVHNode2> & nodes, int depth);
 

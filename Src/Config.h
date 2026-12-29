@@ -22,6 +22,17 @@ enum struct CounterCostMode {
 	MAXIMUM
 };
 
+// Mutually exclusive geometric metrics for the greedy Wald BVH8 collapse.
+// SURFACE_AREA preserves the original implementation. The alternatives are
+// intentionally selected by one enum so experimental penalties cannot be
+// combined accidentally.
+enum struct WaldCollapseMetric {
+	SURFACE_AREA,
+	SUBTREE_SAH,
+	PRIMITIVE_PENALTY,
+	FRONTIER_OVERLAP
+};
+
 enum struct CounterQuaternionDistribution {
 	UNIFORM,
 	WORLD_HORIZON_SINE,
@@ -86,6 +97,11 @@ struct CPUConfig {
 	bool     enable_bvh2_to_bvh8_experiment = false;
 	bool     enable_bvh2_to_bvh4_experiment = false;
 	bool     enable_bvh_counter_collection = true;
+	// Optional persistent traversal-counter cache. Saving occurs after a normal
+	// BVH2 collection pass; loading skips that pass and reuses the exact counters
+	// for another collapse method or cost weight.
+	String   counter_cache_save_filename;
+	String   counter_cache_load_filename;
 	// Prefer counter_camera_views during pixel-counter collection when the
 	// manifest provides them. Disable this to collect and measure FPS on the
 	// same camera_keyframes path.
@@ -98,6 +114,10 @@ struct CPUConfig {
 	// positions and rotations are never interpolated. This is opt-in so all
 	// historical camera_keyframes/counter_camera_views experiments are unchanged.
 	bool     use_enclosed_camera_views = false;
+	// Restrict enclosed-view counter collection to one station while leaving
+	// post-collapse FPS evaluation on every enclosed station. -1 preserves the
+	// historical round-robin collection over all enclosed_camera_views.
+	int      enclosed_counter_station_index = -1;
 	// Records the number of camera/path rays traced at every bounce while the
 	// source BVH2 is active. This is a measurement-only mode: it stops after
 	// collection and does not collapse to BVH8.
@@ -115,6 +135,20 @@ struct CPUConfig {
 	// process without editing source files.
 	bool     enable_counter_collapse = true;
 	bool     enable_wald_collapse = false;
+	WaldCollapseMetric wald_collapse_metric = WaldCollapseMetric::SURFACE_AREA;
+	// SUBTREE_SAH uses SAH only above this exclusive BVH2 depth. -1 uses it
+	// throughout the tree; zero therefore recovers the original SA metric.
+	int      wald_sah_max_depth = -1;
+	// PRIMITIVE_PENALTY score:
+	// SA * (1 + min(weight * log2(subtree primitive count), max penalty)).
+	float    wald_primitive_weight = 0.25f;
+	float    wald_primitive_max_penalty = 2.0f;
+	// FRONTIER_OVERLAP evaluates each prospective child frontier with
+	// alpha * sum(SA) + beta * sum(pairwise overlap SA), alpha = 1 - beta.
+	// beta is scaled by pow(local subtree primitives / scene primitives, power)
+	// so overlap receives more weight near the top of the tree.
+	float    wald_overlap_beta_max = 0.5f;
+	float    wald_overlap_beta_power = 1.0f;
 	// Relative weight of the measured traversal term. In additive mode zero
 	// recovers the surface-area collapse; one preserves the original blend.
 	float    counter_cost_lambda = 1.0f;

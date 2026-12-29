@@ -77,6 +77,88 @@ void BVH8Converter::calculate_depths(int node_index, const Array<BVHNode2> & nod
 	calculate_depths(node.left + 1, nodes, depth + 1);
 }
 
+int BVH8Converter::calculate_greedy_metrics(int node_index, const Array<BVHNode2> & nodes) {
+	const BVHNode2 & node = nodes[node_index];
+	if (node.is_leaf()) {
+		subtreePrimitiveCounts[node_index] = int(node.count);
+		subtreeSahCosts[node_index] = float(node.count) * cpu_config.sah_cost_leaf;
+		return int(node.count);
+	}
+
+	const int left_count = calculate_greedy_metrics(node.left, nodes);
+	const int right_count = calculate_greedy_metrics(node.left + 1, nodes);
+	const float parent_area = node.aabb.surface_area();
+	const float left_area = nodes[node.left].aabb.surface_area();
+	const float right_area = nodes[node.left + 1].aabb.surface_area();
+	const float child_cost = left_area * subtreeSahCosts[node.left] +
+		right_area * subtreeSahCosts[node.left + 1];
+
+	subtreePrimitiveCounts[node_index] = left_count + right_count;
+	subtreeSahCosts[node_index] = cpu_config.sah_cost_node +
+		(parent_area > 0.0f ? child_cost / parent_area : 0.0f);
+	return subtreePrimitiveCounts[node_index];
+}
+
+float BVH8Converter::greedy_geometry_score(
+	int root_index,
+	int node_index,
+	const Array<BVHNode2> & nodes) const {
+	const float area = nodes[node_index].aabb.surface_area();
+	switch (waldCollapseMetric) {
+		case WaldCollapseMetric::SURFACE_AREA:
+			return area;
+		case WaldCollapseMetric::SUBTREE_SAH:
+			// Select the metric for the complete wide-node frontier from the
+			// collapse root depth. This avoids comparing dimensionless SAH values
+			// with surface areas when frontier nodes have different BVH2 depths.
+			return waldSahMaxDepth < 0 || nodeDepths[root_index] < waldSahMaxDepth
+				? subtreeSahCosts[node_index]
+				: area;
+		case WaldCollapseMetric::PRIMITIVE_PENALTY: {
+			const float primitive_count = float(Math::max(subtreePrimitiveCounts[node_index], 1));
+			const float penalty = Math::min(
+				waldPrimitiveWeight * log2f(primitive_count),
+				waldPrimitiveMaxPenalty);
+			return area * (1.0f + penalty);
+		}
+		case WaldCollapseMetric::FRONTIER_OVERLAP:
+			// This metric evaluates the complete prospective frontier instead.
+			ASSERT_UNREACHABLE();
+			return area;
+		default:
+			ASSERT_UNREACHABLE();
+			return area;
+	}
+}
+
+float BVH8Converter::frontier_overlap_cost(
+	int root_index,
+	const Array<BVHNode2> & nodes,
+	const int children[8],
+	int child_count) const {
+	ASSERT(child_count > 0 && child_count <= 8);
+	const int scene_primitives = Math::max(subtreePrimitiveCounts[0], 1);
+	const float coverage = Math::clamp(
+		float(subtreePrimitiveCounts[root_index]) / float(scene_primitives),
+		0.0f, 1.0f);
+	const float beta = Math::clamp(
+		waldOverlapBetaMax * powf(coverage, waldOverlapBetaPower),
+		0.0f, 1.0f);
+	const float alpha = 1.0f - beta;
+
+	float surface_sum = 0.0f;
+	float overlap_sum = 0.0f;
+	for (int i = 0; i < child_count; i++) {
+		const AABB & a = nodes[children[i]].aabb;
+		surface_sum += a.surface_area();
+		for (int j = i + 1; j < child_count; j++) {
+			const AABB overlap = AABB::overlap(a, nodes[children[j]].aabb);
+			if (overlap.is_valid()) overlap_sum += overlap.surface_area();
+		}
+	}
+	return alpha * surface_sum + beta * overlap_sum;
+}
+
 void BVH8Converter::convert_greedy() {
 	if (bvh2.nodes.size() == 0) {
 		IO::print("ERROR: BVH8 greedy converter requires a non-empty BVH2!\n"_sv);
@@ -94,7 +176,10 @@ void BVH8Converter::convert_greedy() {
 	bvh8.nodes.clear();
 	bvh8.nodes.emplace_back(); // Root
 	nodeDepths.resize(bvh2.nodes.size());
+	subtreePrimitiveCounts.resize(bvh2.nodes.size());
+	subtreeSahCosts.resize(bvh2.nodes.size());
 	calculate_depths(0, bvh2.nodes, 0);
+	calculate_greedy_metrics(0, bvh2.nodes);
 
 	collapse_greedy(bvh2.nodes, bvh2.indices, 0, 0);
 	ASSERT(bvh8.indices.size() == bvh2.indices.size());
@@ -244,9 +329,27 @@ void BVH8Converter::get_children_greedy(int node_index, const Array<BVHNode2> & 
 		int largest_index = INVALID;
 		float largest_area = -1.0f;
 		float largest_surface_share = -1.0f;
-		for (int i = 0; i < child_count; i++) {
-			const BVHNode2 & child = nodes[children[i]];
-			if (child.is_leaf()) continue;
+		if (!guRDTC && !use_counter && waldCollapseMetric == WaldCollapseMetric::FRONTIER_OVERLAP) {
+			float smallest_cost = std::numeric_limits<float>::infinity();
+			for (int i = 0; i < child_count; i++) {
+				const BVHNode2 & child = nodes[children[i]];
+				if (child.is_leaf()) continue;
+
+				int prospective_children[8];
+				memcpy(prospective_children, children, sizeof(prospective_children));
+				prospective_children[i] = child.left;
+				prospective_children[child_count] = child.left + 1;
+				const float cost = frontier_overlap_cost(
+					node_index, nodes, prospective_children, child_count + 1);
+				if (largest_index == INVALID || cost < smallest_cost) {
+					smallest_cost = cost;
+					largest_index = i;
+				}
+			}
+		} else {
+			for (int i = 0; i < child_count; i++) {
+				const BVHNode2 & child = nodes[children[i]];
+				if (child.is_leaf()) continue;
 			if (guRDTC) {
 				// CBTC-RD (Gu et al.): use the measured Pass-test probability only
 				// after it has at least t observations. Sparse samples fall back to
@@ -308,11 +411,12 @@ void BVH8Converter::get_children_greedy(int node_index, const Array<BVHNode2> & 
 				}
 			}
 			else{
-				const float area = child.aabb.surface_area();
-				if (largest_index == INVALID || area > largest_area) {
-					largest_area = area;
+				const float score = greedy_geometry_score(node_index, children[i], nodes);
+				if (largest_index == INVALID || score > largest_area) {
+					largest_area = score;
 					largest_index = i;
 				}
+			}
 			}
 		}
 		if (largest_index == INVALID) break;

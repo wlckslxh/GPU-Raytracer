@@ -104,9 +104,12 @@ static void parse_args(const Array<StringView> & args, Allocator * allocator) {
 	options.emplace_back(StringView { }, "bvh2-to-bvh8-experiment"_sv, "Enables or disables the BVH2 to BVH8 conversion experiment"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_bvh2_to_bvh8_experiment = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "bvh2-to-bvh4-experiment"_sv, "Enables or disables the BVH2 to BVH4 conversion experiment"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_bvh2_to_bvh4_experiment = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "counter-collection"_sv, "Enables or disables BVH2 traversal-counter collection"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_bvh_counter_collection = parse_arg_bool(args[i + 1]); });
+	options.emplace_back(StringView { }, "counter-cache-save"_sv, "Saves collected BVH2 traversal counters to a reusable binary cache"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_cache_save_filename = args[i + 1]; });
+	options.emplace_back(StringView { }, "counter-cache-load"_sv, "Loads a traversal-counter cache and skips BVH2 counter collection"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_cache_load_filename = args[i + 1]; });
 	options.emplace_back(StringView { }, "counter-use-dedicated-views"_sv, "Uses counter_camera_views instead of camera_keyframes while collecting pixel counters"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.use_dedicated_counter_camera_views = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "fps-use-dedicated-views"_sv, "Uses counter_camera_views instead of camera_keyframes for experiment FPS timing"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.use_dedicated_fps_camera_views = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "experiment-use-enclosed-views"_sv, "Uses discrete enclosed_camera_views as fixed, non-interpolated counter/FPS stations"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.use_enclosed_camera_views = parse_arg_bool(args[i + 1]); });
+	options.emplace_back(StringView { }, "enclosed-counter-station"_sv, "Restricts enclosed-view counter collection to one zero-based station; -1 cycles all stations"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enclosed_counter_station_index = Math::max(parse_arg_int(args[i + 1]), -1); });
 	options.emplace_back(StringView { }, "dump-bounce-ray-counts"_sv, "Writes BVH2 path-ray totals per bounce and exits after collection"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_bounce_ray_count_dump = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "experiment-fps"_sv, "Enables or disables post-conversion FPS measurement"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_experiment_fps_measurement = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "profile-fps-cuda-kernels"_sv, "Brackets only measured FPS frames with cudaProfilerStart/Stop"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.profile_fps_cuda_kernels = parse_arg_bool(args[i + 1]); });
@@ -114,6 +117,25 @@ static void parse_args(const Array<StringView> & args, Allocator * allocator) {
 	options.emplace_back(StringView { }, "experiment-tag"_sv, "Adds a sanitized tag to experiment CSV filenames"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.experiment_tag = args[i + 1]; });
 	options.emplace_back(StringView { }, "counter-collapse"_sv, "Uses traversal counters in BVH8 collapse cost evaluation"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_counter_collapse = parse_arg_bool(args[i + 1]); });
 	options.emplace_back(StringView { }, "wald-collapse"_sv, "Uses the greedy Wald-style BVH8 collapse instead of the DP collapse"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.enable_wald_collapse = parse_arg_bool(args[i + 1]); });
+	options.emplace_back(StringView { }, "wald-collapse-metric"_sv, "Selects one standalone Wald BVH8 metric: surface-area, subtree-sah, primitive-penalty, or frontier-overlap"_sv, 1, [](const Array<StringView> & args, size_t i) {
+		if (args[i + 1] == "surface-area") {
+			cpu_config.wald_collapse_metric = WaldCollapseMetric::SURFACE_AREA;
+		} else if (args[i + 1] == "subtree-sah") {
+			cpu_config.wald_collapse_metric = WaldCollapseMetric::SUBTREE_SAH;
+		} else if (args[i + 1] == "primitive-penalty") {
+			cpu_config.wald_collapse_metric = WaldCollapseMetric::PRIMITIVE_PENALTY;
+		} else if (args[i + 1] == "frontier-overlap") {
+			cpu_config.wald_collapse_metric = WaldCollapseMetric::FRONTIER_OVERLAP;
+		} else {
+			IO::print("'{}' is not a recognized Wald collapse metric! Supported options: surface-area, subtree-sah, primitive-penalty, frontier-overlap\n"_sv, args[i + 1]);
+			IO::exit(1);
+		}
+	});
+	options.emplace_back(StringView { }, "wald-sah-max-depth"_sv, "Uses subtree SAH above this exclusive BVH2 depth; -1 enables all depths"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.wald_sah_max_depth = Math::max(parse_arg_int(args[i + 1]), -1); });
+	options.emplace_back(StringView { }, "wald-primitive-weight"_sv, "Sets the nonnegative logarithmic subtree primitive penalty weight"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.wald_primitive_weight = Math::max(parse_arg_float(args[i + 1]), 0.0f); });
+	options.emplace_back(StringView { }, "wald-primitive-max-penalty"_sv, "Caps the additive subtree primitive penalty"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.wald_primitive_max_penalty = Math::max(parse_arg_float(args[i + 1]), 0.0f); });
+	options.emplace_back(StringView { }, "wald-overlap-beta-max"_sv, "Sets the maximum frontier-overlap weight in [0,1]"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.wald_overlap_beta_max = Math::clamp(parse_arg_float(args[i + 1]), 0.0f, 1.0f); });
+	options.emplace_back(StringView { }, "wald-overlap-beta-power"_sv, "Sets the nonnegative subtree-coverage exponent for adaptive overlap weighting"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.wald_overlap_beta_power = Math::max(parse_arg_float(args[i + 1]), 0.0f); });
 	options.emplace_back(StringView { }, "counter-cost-lambda"_sv, "Sets the nonnegative weight of the measured counter term in DP/Wald collapse"_sv, 1, [](const Array<StringView> & args, size_t i) { cpu_config.counter_cost_lambda = Math::max(parse_arg_float(args[i + 1]), 0.0f); });
 	options.emplace_back(StringView { }, "counter-cost-mode"_sv, "Combines normalized surface area and counters using additive, counter-only, or max"_sv, 1, [](const Array<StringView> & args, size_t i) {
 		if (args[i + 1] == "additive") {

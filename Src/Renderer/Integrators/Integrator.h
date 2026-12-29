@@ -249,6 +249,7 @@ struct Integrator {
 	float experiment_fps = 0.0f;
 	bool experiment_finished = false;
 	bool counter_mode = false;
+	bool counter_cache_loaded = false;
 	bool counterCollapse = true;
 	bool waldCollapse = false;
 	bool guRDTC = false;
@@ -276,17 +277,36 @@ struct Integrator {
 			IO::print("Only one of --bvh2-to-bvh4-experiment and --bvh2-to-bvh8-experiment may be enabled.\n"_sv);
 			IO::exit(1);
 		}
+		if (!cpu_config.counter_cache_save_filename.is_empty() && !cpu_config.counter_cache_load_filename.is_empty()) {
+			IO::print("Only one of --counter-cache-save and --counter-cache-load may be specified.\n"_sv);
+			IO::exit(1);
+		}
 		const bool wide_bvh_experiment =
 			cpu_config.enable_bvh2_to_bvh8_experiment || cpu_config.enable_bvh2_to_bvh4_experiment;
 		if (wide_bvh_experiment) {
 			target_wide_bvh_type = cpu_config.enable_bvh2_to_bvh4_experiment ? BVHType::BVH4 : BVHType::BVH8;
+			if (cpu_config.wald_collapse_metric != WaldCollapseMetric::SURFACE_AREA) {
+				if (!waldCollapse) {
+					IO::print("Non-default Wald collapse metrics require --wald-collapse true.\n"_sv);
+					IO::exit(1);
+				}
+				if (counterCollapse || guRDTC) {
+					IO::print("Standalone Wald collapse metrics require --counter-collapse false and --gu-rdtc false.\n"_sv);
+					IO::exit(1);
+				}
+				if (target_wide_bvh_type != BVHType::BVH8) {
+					IO::print("Non-default Wald collapse metrics are currently supported only by the BVH8 experiment path.\n"_sv);
+					IO::exit(1);
+				}
+			}
 			if (target_wide_bvh_type == BVHType::BVH4 && guRDTC) {
 				IO::print("Gu RDTC is currently supported only by the BVH8 experiment path.\n"_sv);
 				IO::exit(1);
 			}
 			// A geometric collapse does not consume traversal counters. Do not run
 			// the BVH2 collection pass or allocate its counter buffers in that case.
-			counter_mode = cpu_config.enable_bvh_counter_collection && (counterCollapse || guRDTC);
+			const bool load_counter_cache = !cpu_config.counter_cache_load_filename.is_empty();
+			counter_mode = !load_counter_cache && cpu_config.enable_bvh_counter_collection && (counterCollapse || guRDTC);
 			if (counter_mode || cpu_config.enable_bounce_ray_count_dump) {
 				gpu_config.num_bounces = cpu_config.counter_collection_bounces;
 				if (cpu_config.disable_russian_roulette_during_counter_collection) {
@@ -364,6 +384,9 @@ struct Integrator {
 
 	void build_tlas();
 	void update_bvh2_parent_indices();
+	uint64_t counter_cache_topology_hash() const;
+	void save_counter_cache() const;
+	void load_counter_cache();
 
 	virtual void update(float delta, Allocator * frame_allocator);
 	virtual void render() = 0;

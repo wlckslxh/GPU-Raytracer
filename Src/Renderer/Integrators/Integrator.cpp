@@ -1,6 +1,8 @@
 #include "Integrator.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 
 #include <GL/glew.h>
@@ -13,6 +15,81 @@
 #include "Core/Allocators/PinnedAllocator.h"
 
 #include "Util/BlueNoise.h"
+
+namespace {
+
+constexpr uint32_t COUNTER_CACHE_VERSION = 1;
+constexpr uint32_t COUNTER_CACHE_FLAG_SEPARATE_SHADOW = 1u << 0;
+
+#pragma pack(push, 1)
+struct CounterCacheHeader {
+	char magic[8];
+	uint32_t version;
+	uint32_t flags;
+	uint64_t topology_hash;
+	uint64_t counter_hash;
+	uint64_t node_count;
+	uint64_t mesh_offset_count;
+	uint64_t counter_frames;
+	int32_t counter_bounces;
+	int32_t quaternions_per_position;
+	uint32_t quaternion_distribution;
+	uint32_t quaternion_roll_mode;
+	float camera_yaw_degrees;
+	float camera_pitch_degrees;
+	float single_ray_yaw_degrees;
+	float single_ray_pitch_degrees;
+	uint32_t single_ray;
+	uint32_t vertex_rays;
+	int32_t rays_per_vertex;
+	uint32_t closest_hit;
+	uint32_t russian_roulette_disabled;
+	int32_t framebuffer_width;
+	int32_t framebuffer_height;
+	int32_t rays_per_pixel;
+	uint32_t russian_roulette_enabled;
+	uint32_t next_event_estimation_enabled;
+};
+#pragma pack(pop)
+
+uint64_t hash_bytes(uint64_t hash, const void * data, size_t size) {
+	const uint8_t * bytes = static_cast<const uint8_t *>(data);
+	for (size_t i = 0; i < size; ++i) {
+		hash ^= uint64_t(bytes[i]);
+		hash *= 1099511628211ull;
+	}
+	return hash;
+}
+
+template<typename T>
+uint64_t hash_value(uint64_t hash, const T & value) {
+	return hash_bytes(hash, &value, sizeof(value));
+}
+
+uint64_t hash_bvh2(uint64_t hash, const BVH2 & bvh, size_t node_count) {
+	hash = hash_value(hash, node_count);
+	for (size_t i = 0; i < node_count; ++i) {
+		const BVHNode2 & node = bvh.nodes[i];
+		hash = hash_value(hash, node.aabb.min.x);
+		hash = hash_value(hash, node.aabb.min.y);
+		hash = hash_value(hash, node.aabb.min.z);
+		hash = hash_value(hash, node.aabb.max.x);
+		hash = hash_value(hash, node.aabb.max.y);
+		hash = hash_value(hash, node.aabb.max.z);
+		hash = hash_value(hash, node.left);
+		const uint32_t count = node.count;
+		const uint32_t axis = node.axis;
+		hash = hash_value(hash, count);
+		hash = hash_value(hash, axis);
+	}
+	hash = hash_value(hash, bvh.indices.size());
+	if (bvh.indices.size() > 0) {
+		hash = hash_bytes(hash, bvh.indices.data(), sizeof(int) * bvh.indices.size());
+	}
+	return hash;
+}
+
+}
 
 #if 0 // Replaced by scene-manifest camera presets and keyframes in Scene.
 namespace {
@@ -451,6 +528,10 @@ void Integrator::init_geometry() {
 		}
 	}
 
+	bvh_counter_count = aggregated_bvh_node_count;
+	triangle_counter_count = aggregated_index_count;
+	mesh_counter_count = scene.meshes.size();
+
 	//jichan add
 	//set bvh node counters
 	if (counter_mode) {
@@ -460,10 +541,6 @@ void Integrator::init_geometry() {
 		}
 		ptr_triangle_counter = CUDAMemory::malloc<uint64_t>(aggregated_index_count);
 		ptr_mesh_counter = CUDAMemory::malloc<uint64_t>(scene.meshes.size());
-
-		bvh_counter_count = aggregated_bvh_node_count;
-		triangle_counter_count = aggregated_index_count;
-		mesh_counter_count = scene.meshes.size();
 
 		cuda_module.get_global("bvh_counter").set_value(ptr_bvh_counter);
 		cuda_module.get_global("bvh_counter_shadow").set_value(
@@ -745,6 +822,10 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 							cpu_config.counter_quaternions_per_position,
 							cpu_config.counter_collection_frames * uint64_t(cpu_config.counter_quaternions_per_position),
 							cpu_config.counter_collection_render_frames());
+						if (cpu_config.use_enclosed_camera_views && cpu_config.enclosed_counter_station_index >= 0) {
+							IO::print("Counter training is restricted to enclosed station S{}; FPS evaluation remains on every enclosed station.\n"_sv,
+								cpu_config.enclosed_counter_station_index);
+						}
 					}
 					const uint64_t counter_sample_index = cpu_config.counter_quaternion_single_ray
 						? bvh_counter_dumped * uint64_t(cpu_config.counter_quaternions_per_position)
@@ -763,13 +844,20 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 						cpu_config.counter_quaternion_single_ray
 							? cpu_config.counter_single_ray_valid_pitch_degrees
 							: cpu_config.counter_camera_valid_pitch_degrees,
-					cpu_config.use_enclosed_camera_views);
+					cpu_config.use_enclosed_camera_views,
+					cpu_config.enclosed_counter_station_index);
 				} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
 					if (bvh_counter_dumped == 0) {
-						IO::print("Using {} fixed enclosed counter stations without interpolation.\n"_sv,
-							scene.enclosed_camera_views.size());
+						if (cpu_config.enclosed_counter_station_index >= 0) {
+							IO::print("Using only enclosed counter station S{} without interpolation; FPS still evaluates every station.\n"_sv,
+								cpu_config.enclosed_counter_station_index);
+						} else {
+							IO::print("Using {} fixed enclosed counter stations without interpolation.\n"_sv,
+								scene.enclosed_camera_views.size());
+						}
 					}
-					invalidated_camera |= scene.set_enclosed_camera_sample(bvh_counter_dumped);
+					invalidated_camera |= scene.set_enclosed_counter_camera_sample(
+						bvh_counter_dumped, cpu_config.enclosed_counter_station_index);
 				} else if (cpu_config.use_dedicated_counter_camera_views && scene.counter_camera_views.size() > 0) {
 					invalidated_camera |= scene.set_counter_camera_sample(
 						bvh_counter_dumped, cpu_config.counter_collection_frames);
@@ -798,7 +886,8 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 					cpu_config.fps_quaternion_roll_mode,
 					cpu_config.fps_camera_valid_yaw_degrees,
 					cpu_config.fps_camera_valid_pitch_degrees,
-					cpu_config.use_enclosed_camera_views);
+					cpu_config.use_enclosed_camera_views,
+					cpu_config.use_dedicated_fps_camera_views);
 			} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
 				invalidated_camera |= scene.set_enclosed_camera_sample(0);
 			} else if (cpu_config.use_dedicated_fps_camera_views && scene.counter_camera_views.size() > 0) {
@@ -818,7 +907,8 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 					cpu_config.fps_quaternion_roll_mode,
 					cpu_config.fps_camera_valid_yaw_degrees,
 					cpu_config.fps_camera_valid_pitch_degrees,
-					cpu_config.use_enclosed_camera_views);
+					cpu_config.use_enclosed_camera_views,
+					cpu_config.use_dedicated_fps_camera_views);
 			} else if (cpu_config.use_enclosed_camera_views && scene.enclosed_camera_views.size() > 0) {
 				invalidated_camera |= scene.set_enclosed_camera_sample(measuringFrame);
 			} else if (cpu_config.use_dedicated_fps_camera_views && scene.counter_camera_views.size() > 0) {
@@ -910,6 +1000,184 @@ void Integrator::update(float delta, Allocator * frame_allocator) {
 		sample_index++;
 	}
 
+}
+
+uint64_t Integrator::counter_cache_topology_hash() const {
+	uint64_t hash = 1469598103934665603ull;
+	const size_t tlas_node_count = scene.meshes.size() > 0 ? scene.meshes.size() * 2 - 1 : 0;
+	hash = hash_bvh2(hash, tlas_raw, Math::min(tlas_node_count, tlas_raw.nodes.size()));
+	hash = hash_value(hash, scene.asset_manager.mesh_datas.size());
+	for (size_t i = 0; i < scene.asset_manager.mesh_datas.size(); ++i) {
+		const BVH * source = scene.asset_manager.mesh_datas[i].bvh.get();
+		if (source_bvh_type != BVHType::BVH && source_bvh_type != BVHType::SBVH) {
+			IO::print("Counter caches require a BVH2 source (SAH or SBVH).\n"_sv);
+			IO::exit(1);
+		}
+		const BVH2 & bvh = *static_cast<const BVH2 *>(source);
+		hash = hash_value(hash, mesh_data_bvh_offsets[i]);
+		hash = hash_bvh2(hash, bvh, bvh.nodes.size());
+	}
+	return hash;
+}
+
+void Integrator::save_counter_cache() const {
+	if (cpu_config.counter_cache_save_filename.is_empty()) return;
+	if (bvh_counter_results.size() != bvh_counter_count) {
+		IO::print("Cannot save counter cache: expected {} BVH counters, got {}.\n"_sv,
+			bvh_counter_count, bvh_counter_results.size());
+		IO::exit(1);
+	}
+	if (cpu_config.separate_primary_shadow_counters &&
+		bvh_counter_shadow_results.size() != bvh_counter_count) {
+		IO::print("Cannot save counter cache: shadow-counter array is incomplete.\n"_sv);
+		IO::exit(1);
+	}
+
+	CounterCacheHeader header = { };
+	memcpy(header.magic, "BVHCNT01", 8);
+	header.version = COUNTER_CACHE_VERSION;
+	header.flags = cpu_config.separate_primary_shadow_counters
+		? COUNTER_CACHE_FLAG_SEPARATE_SHADOW : 0u;
+	header.topology_hash = counter_cache_topology_hash();
+	header.node_count = bvh_counter_count;
+	header.mesh_offset_count = mesh_data_bvh_offsets.size();
+	header.counter_frames = cpu_config.counter_collection_frames;
+	header.counter_bounces = cpu_config.counter_collection_bounces;
+	header.quaternions_per_position = cpu_config.counter_quaternions_per_position;
+	header.quaternion_distribution = uint32_t(cpu_config.counter_quaternion_distribution);
+	header.quaternion_roll_mode = uint32_t(cpu_config.counter_quaternion_roll_mode);
+	header.camera_yaw_degrees = cpu_config.counter_camera_valid_yaw_degrees;
+	header.camera_pitch_degrees = cpu_config.counter_camera_valid_pitch_degrees;
+	header.single_ray_yaw_degrees = cpu_config.counter_single_ray_valid_yaw_degrees;
+	header.single_ray_pitch_degrees = cpu_config.counter_single_ray_valid_pitch_degrees;
+	header.single_ray = cpu_config.counter_quaternion_single_ray;
+	header.vertex_rays = cpu_config.enable_vertex_counter_rays;
+	header.rays_per_vertex = cpu_config.counter_rays_per_vertex;
+	header.closest_hit = cpu_config.enable_closest_hit_path_counter;
+	header.russian_roulette_disabled = cpu_config.disable_russian_roulette_during_counter_collection;
+	header.framebuffer_width = cpu_config.initial_width;
+	header.framebuffer_height = cpu_config.initial_height;
+	header.rays_per_pixel = cpu_config.rays_per_pixel_per_frame;
+	header.russian_roulette_enabled = gpu_config.enable_russian_roulette;
+	header.next_event_estimation_enabled = gpu_config.enable_next_event_estimation;
+
+	uint64_t counter_hash = 1469598103934665603ull;
+	counter_hash = hash_bytes(counter_hash, mesh_data_bvh_offsets.data(),
+		sizeof(int) * mesh_data_bvh_offsets.size());
+	counter_hash = hash_bytes(counter_hash, bvh_counter_results.data(),
+		sizeof(uint64_t) * bvh_counter_results.size());
+	if (cpu_config.separate_primary_shadow_counters) {
+		counter_hash = hash_bytes(counter_hash, bvh_counter_shadow_results.data(),
+			sizeof(uint64_t) * bvh_counter_shadow_results.size());
+	}
+	header.counter_hash = counter_hash;
+
+	FILE * file = nullptr;
+#ifdef _WIN32
+	fopen_s(&file, cpu_config.counter_cache_save_filename.c_str(), "wb");
+#else
+	file = fopen(cpu_config.counter_cache_save_filename.c_str(), "wb");
+#endif
+	const bool success = file &&
+		fwrite(&header, sizeof(header), 1, file) == 1 &&
+		fwrite(mesh_data_bvh_offsets.data(), sizeof(int), mesh_data_bvh_offsets.size(), file) == mesh_data_bvh_offsets.size() &&
+		fwrite(bvh_counter_results.data(), sizeof(uint64_t), bvh_counter_results.size(), file) == bvh_counter_results.size() &&
+		(!cpu_config.separate_primary_shadow_counters ||
+			fwrite(bvh_counter_shadow_results.data(), sizeof(uint64_t), bvh_counter_shadow_results.size(), file) == bvh_counter_shadow_results.size());
+	if (file) fclose(file);
+	if (!success) {
+		IO::print("Failed to write counter cache '{}'.\n"_sv, cpu_config.counter_cache_save_filename);
+		IO::exit(1);
+	}
+	IO::print("Saved {} BVH traversal counters to '{}'.\n"_sv,
+		bvh_counter_count, cpu_config.counter_cache_save_filename);
+}
+
+void Integrator::load_counter_cache() {
+	if (counter_cache_loaded || cpu_config.counter_cache_load_filename.is_empty()) return;
+
+	FILE * file = nullptr;
+#ifdef _WIN32
+	fopen_s(&file, cpu_config.counter_cache_load_filename.c_str(), "rb");
+#else
+	file = fopen(cpu_config.counter_cache_load_filename.c_str(), "rb");
+#endif
+	CounterCacheHeader header = { };
+	if (!file || fread(&header, sizeof(header), 1, file) != 1) {
+		if (file) fclose(file);
+		IO::print("Failed to open counter cache '{}'.\n"_sv, cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	const uint32_t expected_flags = cpu_config.separate_primary_shadow_counters
+		? COUNTER_CACHE_FLAG_SEPARATE_SHADOW : 0u;
+	const bool metadata_matches =
+		memcmp(header.magic, "BVHCNT01", 8) == 0 &&
+		header.version == COUNTER_CACHE_VERSION &&
+		header.flags == expected_flags &&
+		header.node_count == bvh_counter_count &&
+		header.mesh_offset_count == mesh_data_bvh_offsets.size() &&
+		header.counter_frames == cpu_config.counter_collection_frames &&
+		header.counter_bounces == cpu_config.counter_collection_bounces &&
+		header.quaternions_per_position == cpu_config.counter_quaternions_per_position &&
+		header.quaternion_distribution == uint32_t(cpu_config.counter_quaternion_distribution) &&
+		header.quaternion_roll_mode == uint32_t(cpu_config.counter_quaternion_roll_mode) &&
+		header.camera_yaw_degrees == cpu_config.counter_camera_valid_yaw_degrees &&
+		header.camera_pitch_degrees == cpu_config.counter_camera_valid_pitch_degrees &&
+		header.single_ray_yaw_degrees == cpu_config.counter_single_ray_valid_yaw_degrees &&
+		header.single_ray_pitch_degrees == cpu_config.counter_single_ray_valid_pitch_degrees &&
+		header.single_ray == uint32_t(cpu_config.counter_quaternion_single_ray) &&
+		header.vertex_rays == uint32_t(cpu_config.enable_vertex_counter_rays) &&
+		header.rays_per_vertex == cpu_config.counter_rays_per_vertex &&
+		header.closest_hit == uint32_t(cpu_config.enable_closest_hit_path_counter) &&
+		header.russian_roulette_disabled == uint32_t(cpu_config.disable_russian_roulette_during_counter_collection) &&
+		header.framebuffer_width == cpu_config.initial_width &&
+		header.framebuffer_height == cpu_config.initial_height &&
+		header.rays_per_pixel == cpu_config.rays_per_pixel_per_frame &&
+		header.russian_roulette_enabled == uint32_t(
+			cpu_config.disable_russian_roulette_during_counter_collection ? false : gpu_config.enable_russian_roulette) &&
+		header.next_event_estimation_enabled == uint32_t(gpu_config.enable_next_event_estimation);
+	if (!metadata_matches) {
+		fclose(file);
+		IO::print("Counter cache '{}' does not match the current collection settings or BVH size.\n"_sv,
+			cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	Array<int> cached_offsets(mesh_data_bvh_offsets.size());
+	bvh_counter_results.resize(bvh_counter_count);
+	if (cpu_config.separate_primary_shadow_counters) {
+		bvh_counter_shadow_results.resize(bvh_counter_count);
+	}
+	const bool read_success =
+		fread(cached_offsets.data(), sizeof(int), cached_offsets.size(), file) == cached_offsets.size() &&
+		fread(bvh_counter_results.data(), sizeof(uint64_t), bvh_counter_results.size(), file) == bvh_counter_results.size() &&
+		(!cpu_config.separate_primary_shadow_counters ||
+			fread(bvh_counter_shadow_results.data(), sizeof(uint64_t), bvh_counter_shadow_results.size(), file) == bvh_counter_shadow_results.size());
+	fclose(file);
+	if (!read_success || memcmp(cached_offsets.data(), mesh_data_bvh_offsets.data(),
+		sizeof(int) * mesh_data_bvh_offsets.size()) != 0) {
+		IO::print("Counter cache '{}' is truncated or has incompatible BVH offsets.\n"_sv,
+			cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	uint64_t counter_hash = 1469598103934665603ull;
+	counter_hash = hash_bytes(counter_hash, cached_offsets.data(), sizeof(int) * cached_offsets.size());
+	counter_hash = hash_bytes(counter_hash, bvh_counter_results.data(), sizeof(uint64_t) * bvh_counter_results.size());
+	if (cpu_config.separate_primary_shadow_counters) {
+		counter_hash = hash_bytes(counter_hash, bvh_counter_shadow_results.data(),
+			sizeof(uint64_t) * bvh_counter_shadow_results.size());
+	}
+	if (header.counter_hash != counter_hash || header.topology_hash != counter_cache_topology_hash()) {
+		IO::print("Counter cache '{}' failed its checksum or BVH topology validation.\n"_sv,
+			cpu_config.counter_cache_load_filename);
+		IO::exit(1);
+	}
+
+	counter_cache_loaded = true;
+	IO::print("Loaded {} BVH traversal counters from '{}'; collection pass skipped.\n"_sv,
+		bvh_counter_count, cpu_config.counter_cache_load_filename);
 }
 
 void Integrator::collapseBVH() {
@@ -1116,6 +1384,12 @@ void Integrator::collapseBVH() {
 		converter.counterCollapse = counterCollapse;
 		converter.counterCostLambda = cpu_config.counter_cost_lambda;
 		converter.counterCostMode = cpu_config.counter_cost_mode;
+		converter.waldCollapseMetric = cpu_config.wald_collapse_metric;
+		converter.waldSahMaxDepth = cpu_config.wald_sah_max_depth;
+		converter.waldPrimitiveWeight = cpu_config.wald_primitive_weight;
+		converter.waldPrimitiveMaxPenalty = cpu_config.wald_primitive_max_penalty;
+		converter.waldOverlapBetaMax = cpu_config.wald_overlap_beta_max;
+		converter.waldOverlapBetaPower = cpu_config.wald_overlap_beta_power;
 		converter.counterCollapseMaxDepth = cpu_config.counter_collapse_max_depth;
 		converter.legacyCounterPrimitiveCost = cpu_config.legacy_counter_primitive_cost;
 		converter.guRDTC = guRDTC;
@@ -1139,6 +1413,12 @@ void Integrator::collapseBVH() {
 	converter.counterCollapse = counterCollapse;
 	converter.counterCostLambda = cpu_config.counter_cost_lambda;
 	converter.counterCostMode = cpu_config.counter_cost_mode;
+	converter.waldCollapseMetric = cpu_config.wald_collapse_metric;
+	converter.waldSahMaxDepth = cpu_config.wald_sah_max_depth;
+	converter.waldPrimitiveWeight = cpu_config.wald_primitive_weight;
+	converter.waldPrimitiveMaxPenalty = cpu_config.wald_primitive_max_penalty;
+	converter.waldOverlapBetaMax = cpu_config.wald_overlap_beta_max;
+	converter.waldOverlapBetaPower = cpu_config.wald_overlap_beta_power;
 	converter.counterCollapseMaxDepth = cpu_config.counter_collapse_max_depth;
 	converter.legacyCounterPrimitiveCost = cpu_config.legacy_counter_primitive_cost;
 	converter.guRDTC = guRDTC;
